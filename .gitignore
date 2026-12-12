@@ -63,3 +63,5 @@ extensions/aura-kotlin/server/
 
 # Остаток от ручной проверки развёртывания .aar (javaProject.ts) — не исходник
 /classes.jar
+
+.agent-state/
