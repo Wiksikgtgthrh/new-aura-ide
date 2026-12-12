@@ -19,10 +19,46 @@
 	},
 	"contributes": {
 		"commands": [
-			{ "command": "auraHarness.install", "title": "Установить/обновить харнесс", "category": "Harness", "enablement": "auraPlugin.aura-harness.enabled == true", "icon": "$(cloud-download)" },
-			{ "command": "auraHarness.doctor", "title": "Проверить окружение (doctor)", "category": "Harness", "enablement": "auraPlugin.aura-harness.enabled == true", "icon": "$(pulse)" },
-			{ "command": "auraHarness.status", "title": "Статус установки", "category": "Harness", "enablement": "auraPlugin.aura-harness.enabled == true", "icon": "$(info)" },
-			{ "command": "auraHarness.openFolder", "title": "Открыть папку харнесса", "category": "Harness", "enablement": "auraPlugin.aura-harness.enabled == true", "icon": "$(folder-opened)" }
+			{
+				"command": "auraHarness.root",
+				"title": "Каталог харнесса (для чата)",
+				"category": "Harness",
+				"enablement": "auraPlugin.aura-harness.enabled == true"
+			},
+			{
+				"command": "auraHarness.install",
+				"title": "Установить/обновить харнесс",
+				"category": "Harness",
+				"enablement": "auraPlugin.aura-harness.enabled == true",
+				"icon": "$(cloud-download)"
+			},
+			{
+				"command": "auraHarness.doctor",
+				"title": "Проверить окружение (doctor)",
+				"category": "Harness",
+				"enablement": "auraPlugin.aura-harness.enabled == true",
+				"icon": "$(pulse)"
+			},
+			{
+				"command": "auraHarness.status",
+				"title": "Статус установки",
+				"category": "Harness",
+				"enablement": "auraPlugin.aura-harness.enabled == true",
+				"icon": "$(info)"
+			},
+			{
+				"command": "auraHarness.openFolder",
+				"title": "Открыть папку харнесса",
+				"category": "Harness",
+				"enablement": "auraPlugin.aura-harness.enabled == true",
+				"icon": "$(folder-opened)"
+			},
+			{
+				"command": "auraHarness.runTool",
+				"title": "Запустить инструмент харнесса (для чата)",
+				"category": "Harness",
+				"enablement": "auraPlugin.aura-harness.enabled == true"
+			}
 		],
 		"configuration": {
 			"title": "Agent Harness",

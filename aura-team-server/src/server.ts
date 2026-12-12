@@ -16,6 +16,7 @@ import { adminRoutes } from './routes/admin.js';
 import { agggRoutes } from './routes/aggg.js';
 import { archiveRoutes, cleanupArchives } from './routes/archives.js';
 import { authRoutes } from './routes/auth.js';
+import { fileRoutes, cleanupFiles } from './routes/files.js';
 import { keyRoutes } from './routes/keys.js';
 import { teamRoutes } from './routes/teams.js';
 import { digest, token } from './security.js';
@@ -48,6 +49,7 @@ export async function createServer() {
 	await app.register(teamRoutes);
 	await app.register(keyRoutes);
 	await app.register(archiveRoutes);
+	await app.register(fileRoutes);
 	await app.register(adminRoutes);
 	await app.register(agggRoutes);
 	// Код администратора сеем хэшем: один раз и до погашения. Уже использованный
@@ -91,6 +93,8 @@ if (process.argv[1] && import.meta.url === new URL(`file://${process.argv[1].rep
 	const app = await createServer();
 	cleanupArchives();
 	setInterval(cleanupArchives, 60 * 60_000).unref();
+	cleanupFiles();
+	setInterval(cleanupFiles, 60 * 60_000).unref();
 	cleanupDeletedTasks(); // очистить корзину сразу при старте (накопилось за время простоя)
 	setInterval(cleanupDeletedTasks, 6 * 60 * 60_000).unref(); // затем раз в 6 часов
 	setInterval(() => database.prepare('DELETE FROM device_codes WHERE expires_at<=?').run(new Date().toISOString()), 60 * 60_000).unref();

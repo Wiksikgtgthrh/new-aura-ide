@@ -875,8 +875,27 @@ export async function activate(context: vscode.ExtensionContext): Promise<AuraTe
 		if (target && nextRole) { await api.changeRole(requireTeam(state), target.id, nextRole); await refresh(); }
 	});
 	register('auraTeam.createProject', async (name?: string, gitUrl?: string, branch?: string) => {
-		await api.createProject(requireTeam(state), name ?? await requiredInput(vscode.l10n.t('Project name')), gitUrl ?? await requiredInput(vscode.l10n.t('Git repository URL')), branch ?? await requiredInput(vscode.l10n.t('Default branch'), 'main'));
+		const teamId = requireTeam(state);
+		const projectName = name ?? await requiredInput(vscode.l10n.t('Project name'));
+		const projectUrl = gitUrl ?? await requiredInput(vscode.l10n.t('Git repository URL'));
+		const projectBranch = branch ?? await requiredInput(vscode.l10n.t('Default branch'), 'main');
+		await api.createProject(teamId, projectName, projectUrl, projectBranch);
 		await refresh();
+		// The Team record is not a workspace. Offer the local step without blocking the Team form.
+		const openFolder = vscode.l10n.t('Open Project Folder');
+		const clone = vscode.l10n.t('Clone and Open');
+		void vscode.window.showInformationMessage(
+			vscode.l10n.t('Team project created. Open a local copy to see its files in Explorer.'),
+			openFolder, clone,
+		).then(async choice => {
+			if (choice === openFolder) {
+				await vscode.commands.executeCommand('auraTeam.openWorkspaceFolder');
+			} else if (choice === clone) {
+				await gitSvc().getProject(projectUrl);
+			}
+		}).catch(() => {
+			void vscode.window.showErrorMessage(vscode.l10n.t('Could not open the local project. Check the repository URL or open an existing folder.'));
+		});
 	});
 	register('auraTeam.createTask', async (title?: string, status?: string, assigneeId?: string) => {
 		const created = await api.createTask(requireTeam(state), title ?? await requiredInput(vscode.l10n.t('Task title')), (status as never) ?? undefined, assigneeId);

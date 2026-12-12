@@ -32,6 +32,10 @@
 .aura-api-editor .codicon {
 	font-size: 14px;
 	line-height: 1;
+	/* На Windows глифы кодиконов получают субпиксельный AA, и у «+» и шестерёнки
+	   появляются красно-синие каймы. -webkit-font-smoothing здесь не работает;
+	   снимает каймы только собственный композитный слой. */
+	transform: translateZ(0);
 }
 
 /* ---- Hero ---- */
@@ -48,7 +52,7 @@
 	display: flex;
 	flex-direction: column;
 	gap: var(--sp-1);
-	min-width: 260px;
+	min-width: 0;
 	flex: 1 1 360px;
 }
 
@@ -64,6 +68,7 @@
 }
 
 .aura-api-header-icon {
+	flex: none;
 	width: 32px;
 	height: 32px;
 	border-radius: 8px;
@@ -299,18 +304,25 @@
 	align-items: center;
 	justify-content: center;
 	gap: 4px;
-	min-width: 26px;
-	height: 26px;
+	box-sizing: border-box;
+	min-width: 30px;
+	height: 30px;
 	padding: 0 5px;
-	border: none;
+	border: 1px solid transparent;
 	border-radius: var(--r-ctl);
 	background: transparent;
-	color: var(--aura-fg-muted);
+	color: var(--vscode-icon-foreground, var(--aura-fg));
 	cursor: pointer;
 	transition:
 		background var(--dur-2) var(--ease-out),
 		color var(--dur-2) var(--ease-out),
 		opacity var(--dur-2) var(--ease-out);
+}
+
+.aura-api-icon-btn > .codicon {
+	flex: none;
+	font-size: 16px;
+	line-height: 1;
 }
 
 .aura-api-icon-btn:hover:not(:disabled) {
@@ -430,7 +442,27 @@
 .aura-api-table .col-status { width: 150px; }
 .aura-api-table .col-ping { width: 84px; }
 .aura-api-table .col-group { width: 12%; }
-.aura-api-table .col-actions { width: 132px; }
+.aura-api-table .col-actions { width: 136px; }
+
+/* В узкой группе редактора действия остаются у края, а не наезжают на текст. */
+.aura-api-table-wrap { container-type: inline-size; }
+@container (max-width: 720px) {
+	.aura-api-table .col-model,
+	.aura-api-table .col-group { display: none; }
+	.aura-api-table .col-status { width: 94px; }
+	.aura-api-table .col-ping { width: 62px; }
+}
+@container (max-width: 470px) {
+	.aura-api-table .col-ping { display: none; }
+	.aura-api-table .col-actions { width: 68px; }
+	.aura-api-table .aura-api-actions-row { flex-wrap: wrap; padding-block: 4px; }
+	.aura-api-table .aura-api-icon-btn.danger-confirm { white-space: normal; height: auto; min-height: 30px; }
+}
+.aura-api-compact-status { display: none; }
+@container (max-width: 345px) {
+	.aura-api-table .col-status { display: none; }
+	.aura-api-compact-status { display: block; }
+}
 
 /* Row hover / selection */
 .aura-api-row {
@@ -848,18 +880,16 @@
 	gap: 2px;
 }
 
-/* Действия приглушены, пока строку не навели — меньше визуального шума */
 .aura-api-actions .aura-api-icon-btn {
-	opacity: 0.5;
+	background: var(--vscode-toolbar-hoverBackground, transparent);
 }
 
-.aura-api-row:hover .aura-api-actions .aura-api-icon-btn,
-.aura-api-row.expanded .aura-api-actions .aura-api-icon-btn,
-.aura-api-row:focus-within .aura-api-actions .aura-api-icon-btn,
-.aura-api-actions .aura-api-icon-btn.active,
-.aura-api-actions .aura-api-icon-btn.danger-confirm,
-.aura-api-actions .aura-api-icon-btn.spinning {
-	opacity: 1;
+.aura-api-actions .aura-api-icon-btn:hover:not(:disabled) {
+	border-color: var(--vscode-contrastBorder, var(--aura-line));
+}
+
+.aura-api-actions .aura-api-icon-btn.danger-confirm {
+	background: var(--aura-err);
 }
 
 /* ---- Detail row (expandable) ---- */
@@ -1159,7 +1189,8 @@
 		animation: none;
 	}
 
-	.aura-badge.info::before {
+	.aura-badge.info::before,
+	.aura-api-icon-btn.spinning .codicon {
 		animation: none;
 	}
 }

@@ -106,6 +106,9 @@ Source: "snapshot_blob.bin"; DestDir: "{app}"; Flags: ignoreversion; Check: IsVe
 Source: "v8_context_snapshot.bin"; DestDir: "{app}"; Flags: ignoreversion; Check: IsVersionedUpdate
 Source: "version"; DestDir: "{app}"; Flags: ignoreversion; Check: IsVersionedUpdate
 Source: "resources\default_app.asar"; DestDir: "{app}\resources"; Flags: ignoreversion; Check: IsVersionedUpdate
+// Копия в папке версии: `inno_updater --gc` вычищает default_app.asar из корня,
+// и RestoreVersionedElectronRoot возвращает его отсюда при каждом старте.
+Source: "resources\default_app.asar"; DestDir: "{app}\{#VersionedResourcesFolder}\resources"; Flags: ignoreversion; Check: IsVersionedUpdate
 Source: "locales\*"; DestDir: "{app}\locales"; Flags: ignoreversion; Check: IsVersionedUpdate
 Source: "policies\*"; DestDir: "{code:GetDestDir}\{#VersionedResourcesFolder}\policies"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "bin\{#TunnelApplicationName}.exe"; DestDir: "{code:GetDestDir}\bin"; DestName: "{code:GetBinDirTunnelApplicationFilename}"; Flags: ignoreversion skipifsourcedoesntexist
@@ -1740,6 +1743,92 @@ begin
 #endif
 end;
 
+// Возвращает в корень установки всё, что нужно официальной сборке Electron:
+// `inno_updater --gc` (бинарник Microsoft) вычищает из {app} всё, что не exe, не папка
+// версии и не bin — включая icudtl.dat, *.pak, *.dll, locales и resources. Патченный
+// Electron MS читает папку версии из ресурсной строки exe, официальный — нет, поэтому
+// после gc эти файлы надо вернуть, иначе приложение падает на старте:
+// [ERROR:base\i18n\icu_util.cc:232] Invalid file descriptor to ICU data received.
+procedure CopyDirFiles(const SrcDir, DstDir: String);
+var
+  FindRec: TFindRec;
+begin
+  if not ForceDirectories(DstDir) then begin
+    Log('RestoreVersionedElectronRoot: cannot create ' + DstDir);
+    exit;
+  end;
+  if FindFirst(SrcDir + '\*', FindRec) then begin
+    try
+      repeat
+        if (FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0 then begin
+          if not FileCopy(SrcDir + '\' + FindRec.Name, DstDir + '\' + FindRec.Name, False) then
+            Log('RestoreVersionedElectronRoot: failed to copy ' + FindRec.Name);
+        end;
+      until not FindNext(FindRec);
+    finally
+      FindClose(FindRec);
+    end;
+  end;
+end;
+
+procedure RestoreVersionedElectronRoot();
+var
+  LinkResultCode: Integer;
+  FindRec: TFindRec;
+  Src, LinkPath, LinkTarget, VersionedDir, AppDir: String;
+begin
+  if not IsVersionedUpdate() then begin
+    exit;
+  end;
+
+  AppDir := ExpandConstant('{app}');
+  VersionedDir := AppDir + '\{#VersionedResourcesFolder}';
+  Log('RestoreVersionedElectronRoot: restoring Electron files from ' + VersionedDir);
+
+  // Корневые файлы: dll, *.pak, icudtl.dat, snapshot*.bin, version. Всё, кроме exe и папок.
+  if FindFirst(VersionedDir + '\*', FindRec) then begin
+    try
+      repeat
+        if (FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0 then begin
+          if CompareText(ExtractFileExt(FindRec.Name), '.exe') <> 0 then begin
+            if not FileCopy(VersionedDir + '\' + FindRec.Name, AppDir + '\' + FindRec.Name, False) then
+              Log('RestoreVersionedElectronRoot: failed to copy ' + FindRec.Name);
+          end;
+        end;
+      until not FindNext(FindRec);
+    finally
+      FindClose(FindRec);
+    end;
+  end;
+
+  CopyDirFiles(VersionedDir + '\locales', AppDir + '\locales');
+
+  Src := VersionedDir + '\resources\default_app.asar';
+  if FileExists(Src) then begin
+    ForceDirectories(AppDir + '\resources');
+    if not FileCopy(Src, AppDir + '\resources\default_app.asar', False) then
+      Log('RestoreVersionedElectronRoot: default_app.asar copy failed');
+  end;
+
+  // Electron ищет приложение в resources\app. Папка версии — отдельный каталог, поэтому
+  // ставим junction (~0 байт), а не копию 600 МБ. Junction не требует прав администратора.
+  LinkPath := AppDir + '\resources\app';
+  LinkTarget := VersionedDir + '\resources\app';
+  // rmdir по junction удаляет только саму ссылку, не трогая папку версии: иначе ссылка
+  // осталась бы на прошлый коммит.
+  ShellExec('', ExpandConstant('{cmd}'), '/c rmdir "' + LinkPath + '"', '', SW_HIDE, ewWaitUntilTerminated, LinkResultCode);
+  if not DirExists(LinkPath) then begin
+    ForceDirectories(AppDir + '\resources');
+    if ShellExec('', ExpandConstant('{cmd}'), '/c mklink /J "' + LinkPath + '" "' + LinkTarget + '"', '', SW_HIDE, ewWaitUntilTerminated, LinkResultCode) then begin
+      Log('RestoreVersionedElectronRoot: junction created (exit ' + IntToStr(LinkResultCode) + ')');
+    end else begin
+      Log('RestoreVersionedElectronRoot: mklink failed with ' + IntToStr(LinkResultCode));
+    end;
+  end else begin
+    Log('RestoreVersionedElectronRoot: ' + LinkPath + ' already exists, left as is');
+  end;
+end;
+
 #ifdef AppxPackageName
 var
   AppxPackageFullname: String;
@@ -1866,6 +1955,7 @@ begin
             Log('Invoking inno_updater to remove previous installation folder');
             Exec(ExpandConstant('{app}\{#VersionedResourcesFolder}\tools\inno_updater.exe'), ExpandConstant('"--gc" "{app}\{#ExeBasename}.exe" "{#VersionedResourcesFolder}" "{#ExeBasename}.exe"'), '', SW_SHOW, ewWaitUntilTerminated, UpdateResultCode);
             Log('inno_updater completed gc successfully');
+            RestoreVersionedElectronRoot();
           end;
         #endif
       end else begin
@@ -1877,6 +1967,7 @@ begin
         Log('Invoking inno_updater to remove previous installation folder');
         Exec(ExpandConstant('{app}\{#VersionedResourcesFolder}\tools\inno_updater.exe'), ExpandConstant('"--gc" "{app}\{#ExeBasename}.exe" "{#VersionedResourcesFolder}" "{#ExeBasename}.exe"'), '', SW_SHOW, ewWaitUntilTerminated, UpdateResultCode);
         Log('inno_updater completed gc successfully');
+        RestoreVersionedElectronRoot();
       end;
     end;
 

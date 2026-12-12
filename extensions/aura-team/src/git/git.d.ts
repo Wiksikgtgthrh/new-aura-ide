@@ -26,7 +26,7 @@ export interface Repository {
 export interface API {
 	readonly git: { readonly path: string };
 	readonly repositories: Repository[];
-	clone(url: Uri, options?: { parentPath?: Uri }): Promise<Uri | null>;
+	clone(url: Uri, options?: { parentPath?: Uri; postCloneAction?: 'none' }): Promise<Uri | null>;
 	registerCredentialsProvider(provider: { getCredentials(host: Uri): Promise<{ username: string; password: string } | undefined> }): Disposable;
 	toGitUri(uri: Uri, ref: string): Uri;
 }

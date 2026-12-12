@@ -56,5 +56,5 @@
 	"configuration.syncIntervalSeconds": "How often to pull changes from GitHub (seconds)",
 	"configuration.syncCommitTemplate": "Commit message template for auto-push. Supports {files} and {date}",
 	"configuration.gitTestCommand": "Command for the 'Run tests' button in the team process (empty — detect automatically: npm test, cargo test, go test, pytest, make test)",
-	"configuration.uiLanguage.auto": "Aura language switch (aura.language), otherwise the IDE language"
+	"configuration.uiLanguage.auto": "Interface language setting (aura.language), otherwise the IDE language"
 }

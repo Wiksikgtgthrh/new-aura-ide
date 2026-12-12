@@ -15,6 +15,12 @@
 	background: var(--vscode-editor-background);
 }
 
+/* На Windows глифы кодиконов получают субпиксельный AA (красно-синие каймы у тонких
+   штрихов). Собственный композитный слой переключает их на обычное сглаживание. */
+.aura-market-tab .codicon {
+	transform: translateZ(0);
+}
+
 /* Скроллится только эта обёртка — оверлей-читалка поверх неё не уезжает. */
 .aura-market-scroll {
 	display: flex;
@@ -105,7 +111,7 @@
 /* --- Сетка карточек --- */
 .aura-market-tab-list {
 	display: grid;
-	grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+	grid-template-columns: repeat(auto-fill, minmax(min(100%, 360px), 1fr));
 	gap: var(--sp-3);
 	width: 100%;
 	max-width: 1080px;
@@ -147,9 +153,50 @@
 	margin: 0;
 }
 
-.aura-market-card-header { display: flex; align-items: center; gap: 6px; }
-.aura-market-card-check { font-size: 16px; color: var(--aura-ok); flex: none; }
-.aura-market-card-name { font-weight: 600; font-size: 14px; }
+.aura-market-card-header { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-2); }
+.aura-market-card-identity { flex: 1 1 100px; min-width: 0; }
+.aura-market-card-name { margin: 0; font-weight: 600; font-size: 14px; line-height: 1.35; }
+.aura-market-card-name,
+.aura-market-card-meta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.aura-market-item-icon {
+	box-sizing: border-box;
+	flex: none;
+	display: inline-grid;
+	place-items: center;
+	inline-size: 36px;
+	block-size: 36px;
+	border: 1px solid var(--vscode-contrastBorder, var(--aura-line));
+	border-radius: var(--r-ctl);
+	background: var(--aura-surface-alt);
+	color: var(--vscode-icon-foreground, var(--vscode-foreground));
+}
+.aura-market-item-icon.api {
+	background: color-mix(in srgb, var(--aura-focus) 14%, var(--aura-surface));
+	color: var(--vscode-textLink-foreground);
+}
+.aura-market-item-icon > .codicon { font-size: 18px; line-height: 1; }
+.aura-market-item-icon.large { inline-size: 48px; block-size: 48px; }
+.aura-market-item-icon.large > .codicon { font-size: 22px; }
+
+.aura-market-card-status {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	padding: 2px 7px;
+	border: 1px solid var(--vscode-contrastBorder, var(--aura-line));
+	border-radius: 999px;
+	font-size: 11px;
+	color: var(--vscode-descriptionForeground);
+	white-space: nowrap;
+}
+.aura-market-card-status.enabled { color: var(--aura-ok); }
+.aura-market-card-status > .codicon { font-size: 12px; line-height: 1; }
+
+.aura-market-tab button:focus-visible {
+	outline: 1px solid var(--vscode-focusBorder);
+	outline-offset: 2px;
+}
 
 .aura-market-item-badge {
 	font-size: 10px;
@@ -243,11 +290,12 @@
 	padding: var(--sp-2) var(--sp-3) var(--sp-2) var(--sp-4);
 	border-bottom: 1px solid var(--aura-line);
 }
-.aura-market-reader-icon { color: var(--vscode-descriptionForeground); flex: none; }
-.aura-market-reader-heading { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.aura-market-reader-title { font-weight: 600; font-size: 13px; }
+.aura-market-reader-heading { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; }
+.aura-market-reader-title { font-weight: 600; font-size: 15px; }
 .aura-market-reader-meta { font-size: 11px; color: var(--vscode-descriptionForeground); }
-.aura-market-reader-close { margin-left: auto; }
+.aura-market-reader-title,
+.aura-market-reader-meta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.aura-market-reader-close { flex: none; }
 
 .aura-market-reader-body {
 	flex: 1;

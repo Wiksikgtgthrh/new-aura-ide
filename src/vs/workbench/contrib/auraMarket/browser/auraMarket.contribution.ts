@@ -64,6 +64,19 @@ registerAction2(class extends Action2 {
 	}
 });
 
+registerAction2(class extends Action2 {
+	constructor() {
+		super({ id: 'auraMarket.openGuide', title: localize2('auraMarket.openGuide', 'Open Market Guide'), f1: false });
+	}
+	override async run(accessor: ServicesAccessor, itemId?: unknown, section?: unknown): Promise<void> {
+		if (typeof itemId !== 'string' || !AURA_MARKET_ITEMS.some(item => item.id === itemId)) { return; }
+		const editor = accessor.get(IEditorService);
+		const instantiation = accessor.get(IInstantiationService);
+		const pane = await editor.openEditor(instantiation.createInstance(AuraMarketEditorInput), { pinned: true });
+		if (pane instanceof AuraMarketEditorPane) { pane.openGuide(itemId, 'guide', typeof section === 'string' ? section : undefined); }
+	}
+});
+
 // --- Иконка слева: клик = сразу открыть вкладку и закрыть пустой сайдбар ---
 class AuraMarketLauncherViewPane extends ViewPane {
 	constructor(

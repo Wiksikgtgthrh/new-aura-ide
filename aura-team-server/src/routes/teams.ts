@@ -14,13 +14,43 @@ import { digest, id, token } from '../security.js';
 export async function teamRoutes(app: FastifyInstance): Promise<void> {
 	app.get('/v1/me', async request => {
 		const user = await userId(request);
-		const profile = database.prepare('SELECT id,email,display_name AS displayName FROM users WHERE id=?').get(user);
-		const teams = database.prepare('SELECT t.id,t.name,m.role FROM teams t JOIN memberships m ON m.team_id=t.id WHERE m.user_id=? ORDER BY t.name').all(user);
+		const profile = userProfile(user);
+		const teams = database.prepare('SELECT t.id,t.name,m.role,(SELECT COUNT(*) FROM memberships c WHERE c.team_id=t.id) AS memberCount FROM teams t JOIN memberships m ON m.team_id=t.id WHERE m.user_id=? ORDER BY t.name').all(user);
 		// Возможности аккаунта едут вместе с сессией: клиент не делает отдельный запрос
 		// при каждом входе, а версия AGGG 5.2 закрыта до выдачи права. Права приходят
 		// и от команд (source: 'team'), поэтому подпись интерфейса их различает.
 		// admin — признак, что показывать админ-раздел; выдавать права он всё равно не даёт.
 		return { user: profile, teams, entitlements: entitlementsOf(user), admin: isAdmin(user) };
+	});
+
+	app.patch<{ Body: { displayName?: unknown; bio?: unknown; avatarColor?: unknown; status?: unknown } }>('/v1/me', async (request, reply) => {
+		const user = await userId(request);
+		const body = request.body ?? {};
+		const updates: Record<string, unknown> = {};
+		if (body.displayName !== undefined) {
+			const displayName = typeof body.displayName === 'string' ? body.displayName.trim() : '';
+			if (displayName.length < 1 || displayName.length > 60) { return reply.badRequest('displayName must be 1..60 characters'); }
+			updates.display_name = displayName;
+		}
+		if (body.bio !== undefined) {
+			if (typeof body.bio !== 'string' || body.bio.trim().length > 280) { return reply.badRequest('bio must be a string of at most 280 characters'); }
+			updates.bio = body.bio.trim();
+		}
+		if (body.avatarColor !== undefined) {
+			if (body.avatarColor !== null && (typeof body.avatarColor !== 'string' || !/^#[0-9a-fA-F]{6}$/.test(body.avatarColor))) { return reply.badRequest('avatarColor must be #RRGGBB or null'); }
+			updates.avatar_color = body.avatarColor;
+		}
+		if (body.status !== undefined) {
+			if (typeof body.status !== 'string' || !USER_STATUSES.includes(body.status)) { return reply.badRequest(`status must be one of: ${USER_STATUSES.map(value => value || "''").join(', ')}`); }
+			updates.status = body.status;
+		}
+		const fields = Object.keys(updates);
+		if (fields.length > 0) {
+			database.prepare(`UPDATE users SET ${fields.map(field => `${field}=@${field}`).join(',')} WHERE id=@id`).run({ ...updates, id: user });
+			const teamIds = database.prepare('SELECT team_id FROM memberships WHERE user_id=?').all(user) as { team_id: string }[];
+			for (const { team_id } of teamIds) { broadcast(team_id, 'member.changed'); }
+		}
+		return userProfile(user);
 	});
 
 	// Отдельный маршрут — чтобы право можно было перепроверить без перезапуска входа.
@@ -40,6 +70,33 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
 			audit(user, 'team.create', teamId, 'team', teamId);
 		})();
 		return reply.code(201).send({ id: teamId, name, role: 'owner' });
+	});
+
+	app.patch<{ Params: { teamId: string }; Body: { name?: unknown } }>('/v1/teams/:teamId', async (request, reply) => {
+		const user = await userId(request);
+		try { requireRole(user, request.params.teamId, 'maintainer'); } catch (error) { mapAccessError(error); }
+		const name = typeof request.body?.name === 'string' ? request.body.name.trim() : '';
+		if (name.length < 1 || name.length > 80) { return reply.badRequest('Team name must be 1..80 characters'); }
+		const result = database.prepare('UPDATE teams SET name=? WHERE id=?').run(name, request.params.teamId);
+		if (result.changes !== 1) { return reply.notFound(); }
+		audit(user, 'team.rename', request.params.teamId, 'team', request.params.teamId, { name });
+		broadcast(request.params.teamId, 'team.changed');
+		return { id: request.params.teamId, name };
+	});
+
+	// Выход из команды. Владелец не выходит: команда осталась бы без владельца.
+	app.post<{ Params: { teamId: string } }>('/v1/teams/:teamId/leave', async (request, reply) => {
+		const user = await userId(request);
+		let role: string | undefined;
+		try { role = requireRole(user, request.params.teamId, 'viewer'); } catch (error) { mapAccessError(error); }
+		if (role === 'owner') { return reply.badRequest('Owner cannot leave; transfer ownership first'); }
+		database.transaction(() => {
+			database.prepare('DELETE FROM memberships WHERE user_id=? AND team_id=?').run(user, request.params.teamId);
+			database.prepare('DELETE FROM member_quotas WHERE user_id=? AND team_id=?').run(user, request.params.teamId);
+			audit(user, 'membership.leave', request.params.teamId, 'user', user, { role });
+		})();
+		broadcast(request.params.teamId, 'membership.changed');
+		return reply.code(204).send();
 	});
 
 	// Активный инвайт-код команды: создаётся один раз и живёт, пока не пересоздан.
@@ -130,9 +187,10 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
 		const user = await userId(request);
 		try { requireRole(user, request.params.teamId, 'viewer'); } catch (error) { mapAccessError(error); }
 		const online = onlineUserIds(request.params.teamId);
-		const members = (database.prepare('SELECT u.id,u.display_name AS displayName,u.email,m.role,m.last_seen_at AS lastSeenAt FROM memberships m JOIN users u ON u.id=m.user_id WHERE m.team_id=? ORDER BY u.display_name').all(request.params.teamId) as { id: string; displayName: string; email: string; role: string; lastSeenAt: string | null }[]).map(member => ({ ...member, online: online.has(member.id) }));
+		const members = teamMembers(request.params.teamId).map(member => ({ ...member, online: online.has(member.id) }));
 		const projects = database.prepare('SELECT id,team_id AS teamId,name,git_url AS gitUrl,archive_id AS archiveId,owner_id AS ownerId,default_branch AS defaultBranch FROM projects WHERE team_id=?').all(request.params.teamId);
-		const tasks = database.prepare('SELECT t.id,t.team_id AS teamId,t.title,t.description,t.status,t.assignee_id AS assigneeId,u.display_name AS assigneeName,t.position,t.due_at AS dueAt FROM tasks t LEFT JOIN users u ON u.id=t.assignee_id WHERE t.team_id=? AND t.deleted_at IS NULL ORDER BY t.status,t.position').all(request.params.teamId);
+		const tasks = (database.prepare('SELECT t.id,t.team_id AS teamId,t.title,t.description,t.status,t.assignee_id AS assigneeId,u.display_name AS assigneeName,t.position,t.due_at AS dueAt,t.priority,t.labels,t.created_by AS createdBy,t.created_at AS createdAt,t.updated_at AS updatedAt FROM tasks t LEFT JOIN users u ON u.id=t.assignee_id WHERE t.team_id=? AND t.deleted_at IS NULL ORDER BY t.status,t.position').all(request.params.teamId) as Array<Record<string, unknown> & { labels: string }>)
+			.map(task => ({ ...task, labels: parseLabels(task.labels) }));
 		return { members, projects, tasks };
 	});
 
@@ -168,6 +226,24 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
 		audit(user, 'membership.remove', request.params.teamId, 'user', request.params.memberId, { role: target.role });
 		broadcast(request.params.teamId, 'membership.changed');
 		return reply.code(204).send();
+	});
+
+	// Личная дневная квота прокси: null — снять, участник вернётся к общему лимиту сервера.
+	// 0 допустим: так maintainer закрывает участнику прокси, не убирая его из команды.
+	app.put<{ Params: { teamId: string; memberId: string }; Body: { dailyRequests?: unknown } }>('/v1/teams/:teamId/members/:memberId/quota', async (request, reply) => {
+		const user = await userId(request);
+		try { requireRole(user, request.params.teamId, 'maintainer'); } catch (error) { mapAccessError(error); }
+		if (!isMember(request.params.memberId, request.params.teamId)) { return reply.notFound(); }
+		const value = request.body?.dailyRequests;
+		if (value !== null && (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 1_000_000)) { return reply.badRequest('dailyRequests must be an integer 0..1000000 or null'); }
+		if (value === null) {
+			database.prepare('DELETE FROM member_quotas WHERE team_id=? AND user_id=?').run(request.params.teamId, request.params.memberId);
+		} else {
+			database.prepare('INSERT INTO member_quotas(team_id,user_id,daily_requests) VALUES(?,?,?) ON CONFLICT(team_id,user_id) DO UPDATE SET daily_requests=excluded.daily_requests').run(request.params.teamId, request.params.memberId, value);
+		}
+		audit(user, 'member.quota', request.params.teamId, 'user', request.params.memberId, { dailyRequests: value });
+		broadcast(request.params.teamId, 'member.changed');
+		return { ok: true, dailyRequests: value };
 	});
 
 	// Персональное приглашение: maintainer+ добавляет пользователя из каталога сразу в команду.
@@ -220,33 +296,41 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
 		return { ok: true };
 	});
 
-	app.post<{ Params: { teamId: string }; Body: { title?: string; description?: string; assigneeId?: string; dueAt?: string; status?: string } }>('/v1/teams/:teamId/tasks', async (request, reply) => {
+	app.post<{ Params: { teamId: string }; Body: { title?: string; description?: string; assigneeId?: string; dueAt?: string; status?: string; priority?: unknown; labels?: unknown } }>('/v1/teams/:teamId/tasks', async (request, reply) => {
 		const user = await userId(request);
 		try { requireRole(user, request.params.teamId, 'dev'); } catch (error) { mapAccessError(error); }
 		if (!request.body.title?.trim()) { return reply.badRequest('Task title is required'); }
 		const status = request.body.status ?? 'todo';
 		if (!['todo', 'doing', 'review', 'done'].includes(status)) { return reply.badRequest('Invalid task status'); }
 		if (request.body.assigneeId && !isMember(request.body.assigneeId, request.params.teamId)) { return reply.badRequest('Assignee must belong to this team'); }
+		const priority = request.body.priority === undefined ? 'normal' : request.body.priority;
+		if (typeof priority !== 'string' || !TASK_PRIORITIES.includes(priority)) { return reply.badRequest(`priority must be one of: ${TASK_PRIORITIES.join(', ')}`); }
+		const labels = request.body.labels === undefined ? [] : validateLabels(request.body.labels);
+		if (!labels) { return reply.badRequest('labels must be an array of at most 8 strings, 1..24 characters each'); }
 		const taskId = id(); const now = new Date().toISOString();
-		database.prepare('INSERT INTO tasks(id,team_id,title,description,status,assignee_id,position,due_at,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,(SELECT COALESCE(MAX(position),-1)+1 FROM tasks WHERE team_id=? AND status=?),?,?,?,?)')
-			.run(taskId, request.params.teamId, request.body.title.trim(), request.body.description?.trim() ?? '', status, request.body.assigneeId ?? user, request.params.teamId, status, request.body.dueAt ?? null, user, now, now);
+		database.prepare('INSERT INTO tasks(id,team_id,title,description,status,assignee_id,position,due_at,created_by,created_at,updated_at,priority,labels) VALUES(?,?,?,?,?,?,(SELECT COALESCE(MAX(position),-1)+1 FROM tasks WHERE team_id=? AND status=?),?,?,?,?,?,?)')
+			.run(taskId, request.params.teamId, request.body.title.trim(), request.body.description?.trim() ?? '', status, request.body.assigneeId ?? user, request.params.teamId, status, request.body.dueAt ?? null, user, now, now, priority, JSON.stringify(labels));
 		audit(user, 'task.create', request.params.teamId, 'task', taskId);
 		broadcast(request.params.teamId, 'task.changed');
-		return reply.code(201).send(database.prepare('SELECT * FROM tasks WHERE id=?').get(taskId));
+		return reply.code(201).send(taskResponse(taskId));
 	});
 
-	app.patch<{ Params: { teamId: string; taskId: string }; Body: { status?: string; position?: number; assigneeId?: string | null; title?: string; description?: string; dueAt?: string } }>('/v1/teams/:teamId/tasks/:taskId', async (request, reply) => {
+	app.patch<{ Params: { teamId: string; taskId: string }; Body: { status?: string; position?: number; assigneeId?: string | null; title?: string; description?: string; dueAt?: string | null; priority?: unknown; labels?: unknown } }>('/v1/teams/:teamId/tasks/:taskId', async (request, reply) => {
 		const user = await userId(request);
 		try { requireRole(user, request.params.teamId, 'dev'); } catch (error) { mapAccessError(error); }
 		const allowed = ['todo', 'doing', 'review', 'done'];
 		if (request.body.status && !allowed.includes(request.body.status)) { return reply.badRequest('Invalid task status'); }
 		if (request.body.assigneeId && !isMember(request.body.assigneeId, request.params.teamId)) { return reply.badRequest('Assignee must belong to this team'); }
-		const result = database.prepare("UPDATE tasks SET status=COALESCE(@status,status),position=COALESCE(@position,position),assignee_id=CASE WHEN @hasAssignee=1 THEN @assignee ELSE assignee_id END,title=COALESCE(@title,title),description=COALESCE(@description,description),due_at=COALESCE(@dueAt,due_at),updated_at=@now WHERE id=@id AND team_id=@team")
-			.run({ status: request.body.status ?? null, position: request.body.position ?? null, hasAssignee: Object.hasOwn(request.body, 'assigneeId') ? 1 : 0, assignee: request.body.assigneeId ?? null, title: request.body.title?.trim() || null, description: typeof request.body.description === 'string' ? request.body.description : null, dueAt: request.body.dueAt ?? null, now: new Date().toISOString(), id: request.params.taskId, team: request.params.teamId });
+		if (request.body.priority !== undefined && (typeof request.body.priority !== 'string' || !TASK_PRIORITIES.includes(request.body.priority))) { return reply.badRequest(`priority must be one of: ${TASK_PRIORITIES.join(', ')}`); }
+		const labels = request.body.labels === undefined ? undefined : validateLabels(request.body.labels);
+		if (labels === null) { return reply.badRequest('labels must be an array of at most 8 strings, 1..24 characters each'); }
+		// dueAt: null — явный сброс дедлайна (COALESCE его бы проглотил), поэтому как с assigneeId.
+		const result = database.prepare("UPDATE tasks SET status=COALESCE(@status,status),position=COALESCE(@position,position),assignee_id=CASE WHEN @hasAssignee=1 THEN @assignee ELSE assignee_id END,title=COALESCE(@title,title),description=COALESCE(@description,description),due_at=CASE WHEN @hasDueAt=1 THEN @dueAt ELSE due_at END,priority=COALESCE(@priority,priority),labels=COALESCE(@labels,labels),updated_at=@now WHERE id=@id AND team_id=@team")
+			.run({ status: request.body.status ?? null, position: request.body.position ?? null, hasAssignee: Object.hasOwn(request.body, 'assigneeId') ? 1 : 0, assignee: request.body.assigneeId ?? null, title: request.body.title?.trim() || null, description: typeof request.body.description === 'string' ? request.body.description : null, hasDueAt: Object.hasOwn(request.body, 'dueAt') ? 1 : 0, dueAt: request.body.dueAt ?? null, priority: typeof request.body.priority === 'string' ? request.body.priority : null, labels: labels ? JSON.stringify(labels) : null, now: new Date().toISOString(), id: request.params.taskId, team: request.params.teamId });
 		if (result.changes !== 1) { return reply.notFound(); }
 		audit(user, 'task.update', request.params.teamId, 'task', request.params.taskId, request.body);
 		broadcast(request.params.teamId, 'task.changed');
-		return database.prepare('SELECT * FROM tasks WHERE id=?').get(request.params.taskId);
+		return taskResponse(request.params.taskId);
 	});
 
 	// Реордер колонки канбана: в транзакции проставляем позиции 0..n по присланному порядку id.
@@ -342,7 +426,7 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
 		const user = await userId(request);
 		try { requireRole(user, request.params.teamId, 'viewer'); } catch (error) { mapAccessError(error); }
 		const online = onlineUserIds(request.params.teamId);
-		const members = (database.prepare('SELECT u.id,u.display_name AS displayName,u.email,m.role,m.last_seen_at AS lastSeenAt FROM memberships m JOIN users u ON u.id=m.user_id WHERE m.team_id=? ORDER BY u.display_name').all(request.params.teamId) as { id: string; displayName: string; email: string; role: string; lastSeenAt?: string | null }[]).map(member => ({ ...member, online: online.has(member.id) }));
+		const members = teamMembers(request.params.teamId).map(member => ({ ...member, online: online.has(member.id) }));
 		const myTasks = database.prepare("SELECT id,title,status,due_at AS dueAt FROM tasks WHERE team_id=? AND assignee_id=? AND status!='done' AND deleted_at IS NULL ORDER BY due_at IS NULL, due_at LIMIT ?").all(request.params.teamId, user, Math.min(Math.max(Number(request.query.limit ?? 10) || 10, 1), 50));
 		const projects = database.prepare('SELECT id,name,default_branch AS defaultBranch,git_url AS gitUrl FROM projects WHERE team_id=? ORDER BY name').all(request.params.teamId);
 		return { members, myTasks, projects };
@@ -415,4 +499,49 @@ function resolveInviteRole(value: unknown, user: string, teamId: string): { role
 
 function isMember(userId: string, teamId: string): boolean {
 	return Boolean(database.prepare('SELECT 1 FROM memberships WHERE user_id=? AND team_id=?').get(userId, teamId));
+}
+
+const USER_STATUSES = ['', 'online', 'away', 'busy', 'dnd'];
+const TASK_PRIORITIES = ['low', 'normal', 'high', 'urgent'];
+
+/** Профиль пользователя в форме, которую ждут GET и PATCH /v1/me. */
+function userProfile(user: string): Record<string, unknown> | undefined {
+	return database.prepare('SELECT id,email,display_name AS displayName,bio,avatar_color AS avatarColor,status,created_at AS createdAt FROM users WHERE id=?').get(user) as Record<string, unknown> | undefined;
+}
+
+/** Участники для доски и сводки: профиль + личная квота прокси (null — общий лимит). */
+function teamMembers(teamId: string): Array<{ id: string; displayName: string; email: string; role: string; lastSeenAt: string | null; avatarColor: string | null; status: string; bio: string; dailyQuota: number | null }> {
+	return database.prepare(`SELECT u.id,u.display_name AS displayName,u.email,m.role,m.last_seen_at AS lastSeenAt,u.avatar_color AS avatarColor,u.status,u.bio,q.daily_requests AS dailyQuota
+		FROM memberships m JOIN users u ON u.id=m.user_id LEFT JOIN member_quotas q ON q.team_id=m.team_id AND q.user_id=m.user_id
+		WHERE m.team_id=? ORDER BY u.display_name`).all(teamId) as Array<{ id: string; displayName: string; email: string; role: string; lastSeenAt: string | null; avatarColor: string | null; status: string; bio: string; dailyQuota: number | null }>;
+}
+
+/** Метки задачи: до 8 штук, каждая 1..24 символа после trim; null — невалидно. */
+function validateLabels(value: unknown): string[] | null {
+	if (!Array.isArray(value) || value.length > 8) { return null; }
+	const labels: string[] = [];
+	for (const item of value) {
+		if (typeof item !== 'string') { return null; }
+		const label = item.trim();
+		if (label.length < 1 || label.length > 24) { return null; }
+		labels.push(label);
+	}
+	return labels;
+}
+
+function parseLabels(raw: unknown): string[] {
+	try {
+		const parsed = JSON.parse(String(raw ?? '[]'));
+		return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === 'string') : [];
+	} catch { return []; }
+}
+
+/**
+ * Ответ POST/PATCH задачи: прежние snake_case-поля строки (их читает расширение IDE)
+ * плюс camelCase-поля для новой панели; labels — уже массив.
+ */
+function taskResponse(taskId: string): Record<string, unknown> | undefined {
+	const row = database.prepare('SELECT * FROM tasks WHERE id=?').get(taskId) as Record<string, unknown> | undefined;
+	if (!row) { return undefined; }
+	return { ...row, priority: row.priority, labels: parseLabels(row.labels), createdBy: row.created_by, createdAt: row.created_at, updatedAt: row.updated_at };
 }

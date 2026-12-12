@@ -7,7 +7,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { Emitter, Event } from '../../../../base/common/event.js';
-import { CancellationToken } from '../../../../base/common/cancellation.js';
+import { CancellationToken, CancellationTokenSource } from '../../../../base/common/cancellation.js';
 import { ExtensionIdentifier } from '../../../../platform/extensions/common/extensions.js';
 import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
 import {
@@ -15,7 +15,7 @@ import {
 	ILanguageModelChatRequestOptions, ILanguageModelChatInfoOptions, ILanguageModelChatMetadata,
 	IChatMessage, IChatResponsePart,
 } from '../../chat/common/languageModels.js';
-import { IAuraApiKeysService, IAuraApiKey } from '../common/auraApiKeys.js';
+import { IAuraApiKeysService, IAuraApiKey, AuraChatStream } from '../common/auraApiKeys.js';
 import {
 	describeNetworkFailure, describeSlowDecision, describeStreamStall, hasFasterAlternative,
 	isNetworkFailure, routerLimits, slowThresholdMs, bestMedianLatency, medianLatency,
@@ -83,12 +83,20 @@ export class AuraApiChatProvider implements ILanguageModelChatProvider {
 		this.keysService.onDidChangeActiveKey(() => this._onDidChange.fire());
 	}
 
-	/** Здоровые ключи как модели чата: включённые, проверенные, без высокого пинга. */
+	/**
+	 * Ключи, видимые в пикере чата. Помимо «проверен и жив» сюда попадают ключи
+	 * с высоким пингом и ключи, которые ещё не проверялись: иначе после перезапуска
+	 * статусы живут в памяти, и рабочий ключ пропадал из чата до ручной проверки —
+	 * пользователь видел пустой пикер и «нет моделей». Модель остаётся выбираемой
+	 * вручную всегда; из автовыбора медленные ключи по-прежнему исключены.
+	 */
 	private usableKeys(): IAuraApiKey[] {
 		return this.keysService.getKeys().filter(k => {
 			if (k.enabled === false) { return false; }
 			const s = this.keysService.getStatus(k.id);
-			return s.ok === true && !s.excludedHighPing;
+			if (s.checking) { return true; }
+			if (s.ok !== true) { return false; }
+			return true; // высокий пинг — только из автовыбора, в пикере модель остаётся
 		});
 	}
 
@@ -149,10 +157,14 @@ export class AuraApiChatProvider implements ILanguageModelChatProvider {
 	async sendChatRequest(modelId: string, messages: IChatMessage[], _from: ExtensionIdentifier | undefined, options: ILanguageModelChatRequestOptions, token: CancellationToken): Promise<ILanguageModelChatResponse> {
 		// Выбор ключа через роутер (группы → веса → cooldown), fallback — старый список
 		const selectedKeyId = modelId.startsWith(`${API_KEYS_VENDOR}/`) ? modelId.slice(API_KEYS_VENDOR.length + 1) : modelId;
-		const routed = this.keysService.resolveKeyForModel(selectedKeyId);
+		// Ключ мог быть удалён, пока чат держал модель в сессии: тогда роутер выбирает живой,
+		// иначе запрос падал бы с «provider … is not registered» до первого байта.
+		const routed = this.keysService.resolveKeyForModel(selectedKeyId)
+			?? this.keysService.resolveKeyForModel();
 		// Явно выбранная модель доступна вручную всегда — даже если ключ сейчас в статусе ошибки.
 		// Но выключенный ключ (enabled === false) не выбирается никогда.
-		const explicit = this.keysService.getKeys().find(k => k.id === selectedKeyId && k.enabled !== false);
+		const explicit = this.keysService.getKeys().find(k => k.id === selectedKeyId && k.enabled !== false)
+			?? this.keysService.getKeys().find(k => k.enabled !== false);
 		const preferred = explicit ?? routed;
 		if (!preferred) {
 			throw new Error(this.keysService.getKeys().length === 0
@@ -366,11 +378,11 @@ export class AuraApiChatProvider implements ILanguageModelChatProvider {
 				// 5xx — retry с бэкоффом до 3 раз по тому же ключу, затем фейловер.
 				for (let attempt = 0; attempt < 3; attempt++) {
 					if (controller.signal.aborted) { break; }
-					// Попытка живёт в своём AbortController: медленный старт или молчание гасят только её,
-					// а отмена пользователем идёт по мосту от общего контроллера запроса.
-					const attemptController = new AbortController();
-					const abortAttempt = () => attemptController.abort();
-					if (controller.signal.aborted) { abortAttempt(); } else { controller.signal.addEventListener('abort', abortAttempt); }
+					// Попытка живёт в своём CancellationTokenSource: молчание первого токена и пауза
+					// посреди ответа гасят только это соединение; пользовательская отмена приходит
+					// от общего токена запроса, к которому попытка привязана.
+					const attemptCts = new CancellationTokenSource(token);
+					let response: AuraChatStream | undefined = undefined;
 					let attemptReader: ReadableStreamDefaultReader<Uint8Array> | undefined; // для закрытия потока при молчании
 					try {
 						const secret = await self.keysService.getSecret(key.id);
@@ -378,14 +390,13 @@ export class AuraApiChatProvider implements ILanguageModelChatProvider {
 						const request = buildRequest(key, secret);
 						// Трассировка без секрета: только маска ключа.
 						self.logService.trace(`[AuraAPI] chat request → ${key.name} (${key.baseUrl}), key ${self.keysService.maskedSecretLabel(key.id)}, attempt ${attempt + 1}, tools=${tools.length}`);
-						const response = await fetch(request.url, {
-							method: 'POST',
-							headers: request.headers,
-							body: request.body,
-							signal: attemptController.signal,
-						});
-						if (!response.ok || !response.body) {
-							const status = response.status ?? 0;
+						// Запрос идёт через службу запросов воркбенча, а не через fetch:
+						// renderer живёт на origin vscode-file://, и прямой fetch к провайдеру
+						// без CORS-заголовков падал с «Failed to fetch» ещё до ответа.
+						response = await self.keysService.openChatStream(request.url, request.headers, request.body, attemptCts.token);
+						if (!response.ok) {
+							const status = response.status;
+							response.close();
 							self.keysService.reportChatRequestResult(key.id, status);
 							if (status === 401) {
 								throw new Error(`API Keys [${key.name}]: ключ недействителен (HTTP 401)`);
@@ -457,6 +468,7 @@ export class AuraApiChatProvider implements ILanguageModelChatProvider {
 					if (switchToFaster !== undefined) {
 						// В чат ничего не ушло: медленный старт не потерян, уходим на быстрый ключ.
 						try { await reader.cancel(); } catch { /* поток больше не нужен */ }
+						response?.close();
 						lastError = new Error(`API Keys [${key.name}] ${key.model}: ${switchToFaster}`);
 						break;
 					}
@@ -467,7 +479,9 @@ export class AuraApiChatProvider implements ILanguageModelChatProvider {
 					}
 					resolveResult(fullText);
 					cancellationListener.dispose();
-					return;					} catch (e) {
+					response?.close();
+					return;
+				} catch (e) {
 						// Отмена пользователем — не повод наказывать ключ.
 						const cancelled = controller.signal.aborted;
 						const stall = !cancelled && e instanceof AuraStreamStallError;
@@ -477,6 +491,7 @@ export class AuraApiChatProvider implements ILanguageModelChatProvider {
 							self.keysService.reportChatLatency(key.id, e.waitedMs);
 							self.keysService.reportChatNetworkFailure(key.id, describeStreamStall(e.phase, e.waitedMs));
 							if (!yielded) { try { await attemptReader?.cancel(); } catch { /* поток уже не нужен */ } }
+							response?.close();
 						} else if (network) {
 							// Ключ/эндпоинт не отвечает: короткий cooldown, следующий запрос начнётся с другого ключа.
 							self.keysService.reportChatNetworkFailure(key.id, describeNetworkFailure(e));
@@ -485,7 +500,7 @@ export class AuraApiChatProvider implements ILanguageModelChatProvider {
 							// Соединение оборвалось/замолчало на середине ответа: текст уже ушёл в чат, повтор (в том
 							// числе другим ключом) продублировал бы его. Сообщаем, что именно случилось.
 							// Поток бесполезен дальше: гасим его, иначе соединение будет висеть до таймаута сети.
-							attemptController.abort();
+							attemptCts.cancel();
 							const interrupted = stall
 								? new Error(`API Keys [${key.name}] ${key.model}: ${describeStreamStall(e.phase, e.waitedMs)}. Ответ выше не полный — повторите запрос.`)
 								: network
@@ -496,6 +511,7 @@ export class AuraApiChatProvider implements ILanguageModelChatProvider {
 							throw interrupted;
 						}
 						// Ошибка до первого байта — пробуем следующий ключ.
+						response?.close();
 						lastError = stall
 							? new Error(`API Keys [${key.name}] ${key.model} @ ${key.baseUrl}: ${describeStreamStall(e.phase, e.waitedMs)} — переключаюсь на другой ключ`)
 							: network
@@ -503,7 +519,7 @@ export class AuraApiChatProvider implements ILanguageModelChatProvider {
 								: e;
 						break; // выход из цикла retry: 401/429/сеть/молчание не перезапрашиваем по тому же ключу
 					} finally {
-						controller.signal.removeEventListener('abort', abortAttempt);
+						attemptCts.dispose();
 					}
 				}
 			}

@@ -156,20 +156,53 @@ await tick(30);
 check('Space фиксирует перенос: задача в колонке «В работе»', !!document.querySelector('.column[data-status="doing"] .task[data-task="t2"]'));
 check('С клавиатуры задачу можно перенести между колонками', !document.querySelector('.column[data-status="todo"] .task[data-task="t2"]'));
 
-/* ---------- 8. Мышиный drag & drop: плейсхолдер и подсветка колонки ---------- */
-await setState();
+/* ---------- 8. Мышиный drag & drop: линия вставки и подсветка колонки ---------- */
+const withReviewTask = (s) => { s.board.tasks.push({ id: 'review-first', title: 'Review first', status: 'review', position: 0 }); };
+await setState(withReviewTask);
 const dragging = document.querySelector('.task[data-task="t2"]');
 dragging.dispatchEvent(new window.Event('dragstart', { bubbles: true }));
 check('dragstart помечает карточку .dragging', dragging.classList.contains('dragging'));
 const reviewBody2 = document.querySelector('.column[data-status="review"] .column-body');
 reviewBody2.dispatchEvent(new window.Event('dragover', { bubbles: true }));
-check('При перетаскивании раздвигается плейсхолдер', !!reviewBody2.querySelector('.task-placeholder'));
+await tick(40);
+const marker = reviewBody2.querySelector('.task-placeholder');
+check('Линия вставки не двигает соседей', !!marker && /position:\s*absolute/.test(rule('.task-placeholder')));
+let geometryReads = 0;
+const rect = reviewBody2.getBoundingClientRect.bind(reviewBody2);
+reviewBody2.getBoundingClientRect = () => { geometryReads++; return rect(); };
+const snapshot = baseState();
+withReviewTask(snapshot);
+window.dispatchEvent(new window.MessageEvent('message', { data: { type: 'state', state: snapshot } }));
+check('Broadcast не заменяет DOM под курсором', dragging.isConnected && document.querySelector('.task-placeholder') === marker);
+for (let i = 0; i < 100; i++) { reviewBody2.dispatchEvent(new window.MouseEvent('dragover', { bubbles: true, clientY: 50 })); }
+await tick(40);
+check('100 dragover переиспользуют маркер и дают один расчёт за кадр', reviewBody2.querySelector('.task-placeholder') === marker && geometryReads === 1);
 check('Подсказка/подсветка ровно в одной колонке', document.querySelectorAll('.column.drop-hint').length === 1 && document.querySelectorAll('.column.drag-over').length === 1);
 reviewBody2.dispatchEvent(new window.Event('drop', { bubbles: true }));
 await tick(30);
 check('Бросок переносит задачу', !!document.querySelector('.column[data-status="review"] .task[data-task="t2"]'));
 check('После дропа плейсхолдер убран', document.querySelectorAll('.task-placeholder').length === 0);
 check('После дропа подсветка снята', document.querySelectorAll('.column.drag-over, .column.drop-hint').length === 0);
+
+await setState();
+const canceledCard = document.querySelector('.task[data-task="t1"]');
+const doingBody = document.querySelector('.column-body[data-status="doing"]');
+probe('wipLimits.doing = 1');
+canceledCard.dispatchEvent(new window.Event('dragstart', { bubbles: true }));
+doingBody.dispatchEvent(new window.Event('dragover', { bubbles: true }));
+await tick(40);
+check('Колонка с лимитом WIP не показывает линию вставки', doingBody.closest('.column').classList.contains('wip-warn') && !doingBody.querySelector('.task-placeholder'));
+doingBody.dispatchEvent(new window.Event('drop', { bubbles: true }));
+check('Лимит WIP не даёт перенести карточку', canceledCard.closest('.column')?.dataset.status === 'todo');
+probe('delete wipLimits.doing');
+canceledCard.dispatchEvent(new window.Event('dragstart', { bubbles: true }));
+doingBody.dispatchEvent(new window.Event('dragover', { bubbles: true }));
+const updated = baseState();
+updated.board.tasks[0].title = 'Обновление во время переноса';
+window.dispatchEvent(new window.MessageEvent('message', { data: { type: 'state', state: updated } }));
+canceledCard.dispatchEvent(new window.Event('dragend', { bubbles: true }));
+await tick(40);
+check('Отмена снимает маркер и применяет отложенный broadcast', !document.querySelector('.task-placeholder, .dragging, .drag-over') && document.querySelector('.task[data-task="t1"] .task-title').textContent.includes(updated.board.tasks[0].title));
 
 /* ---------- 9. Инлайн-создание: серия без модалки ---------- */
 await setState();
@@ -346,8 +379,7 @@ check('FLIP: снимок геометрии по id задачи', /function ca
 check('FLIP: переезд карточек после перерисовки', /function playTaskMoves\(before/.test(scriptText));
 check('FLIP: render() снимает и проигрывает переезд', /const beforeRects = captureTaskRects\(\);/.test(scriptText) && /playTaskMoves\(beforeRects\)/.test(scriptText));
 check('Счётчики колонок прокручиваются', /function playCountRolls\(before\)/.test(scriptText) && /playCountRolls\(beforeCounts\)/.test(scriptText));
-check('Плейсхолдер раздвигает соседей через FLIP', /function prefersReducedMotion\(\)/.test(scriptText) && /flip\(document\.querySelector\('\.board'\), insert, 120\)/.test(scriptText));
-check('Плейсхолдер растёт из нуля', /ph\.animate\(\[\{ height: '0px'/.test(scriptText));
+
 check('Анимации уважают prefers-reduced-motion', /if \(prefersReducedMotion\(\)\) \{ mutate\(\); return; \}/.test(scriptText));
 
 // Дата: системный индикатор календаря в тёмной теме почти чёрный.

@@ -259,6 +259,18 @@ export function activate(context: vscode.ExtensionContext): AuraHarnessApi {
 		vscode.commands.registerCommand('auraHarness.openFolder', async () => {
 			await vscode.env.openExternal(vscode.Uri.file(service.harnessRoot));
 		}),
+		// Мост для встроенного чата: инструмент `harness` в ядре вызывает эту команду,
+		// чтобы модель сама прогоняла doctor/gates/оркестратор, а не просила пользователя
+		// вводить команды в терминал. Пути и запуск остаются здесь, в расширении.
+		// Каталог установки для ядра чата: правила харнесса подаются модели в системный
+		// промпт, но своё знание о ~/.agent-harness есть только у расширения.
+		vscode.commands.registerCommand('auraHarness.root', async () => service.isInstalled() ? service.harnessRoot : undefined),
+		vscode.commands.registerCommand('auraHarness.runTool', async (tool: string, args?: string[], cwd?: string) => {
+			if (!service.isInstalled()) {
+				throw new Error('Agent Harness ещё не установлен — выполните «Harness: Установить/обновить харнесс».');
+			}
+			return service.run(String(tool ?? ''), Array.isArray(args) ? args.map(String) : [], cwd);
+		}),
 	);
 
 	// Автоустановка не блокирует активацию: прогоняем в фоне.

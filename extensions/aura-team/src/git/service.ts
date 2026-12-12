@@ -41,11 +41,17 @@ export class GitService {
 	}
 
 	async getProject(url: string): Promise<void> {
-		this.log(`git clone ${url}`);
-		const target = await this.api.clone(vscode.Uri.parse(url));
-		if (target) {
-			await vscode.commands.executeCommand('vscode.openFolder', target);
+		const target = await this.api.clone(vscode.Uri.parse(url), { postCloneAction: 'none' });
+		if (!target) { return; }
+		const alreadyOpen = vscode.workspace.workspaceFile?.toString() === target.toString()
+			|| vscode.workspace.workspaceFolders?.some(folder => folder.uri.toString() === target.toString());
+		if (alreadyOpen) {
+			await vscode.commands.executeCommand('workbench.view.explorer');
+			return;
 		}
+		await vscode.commands.executeCommand('vscode.openFolder', target, {
+			forceNewWindow: Boolean(vscode.workspace.workspaceFolders?.length),
+		});
 	}
 
 	/** Снимок состояния репозитория для git-панели вкладки. */

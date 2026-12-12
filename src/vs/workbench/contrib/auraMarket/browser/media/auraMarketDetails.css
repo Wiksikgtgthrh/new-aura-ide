@@ -1,0 +1,43 @@
+.aura-market-tab > .aura-market-scroll[hidden] { display: none; }
+.aura-market-tab > .aura-market-toast { position: absolute; inset-inline: 12px; margin-inline: auto; width: fit-content; max-width: calc(100% - 24px); box-sizing: border-box; }
+.market-card-open { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: start; border: 0; padding: 0; background: none; font: inherit; color: var(--vscode-textLink-foreground); cursor: pointer; }
+.market-card-open:hover { text-decoration: underline; }
+.aura-market-search { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; width: 100%; max-width: 1080px; margin-inline: auto; }
+.aura-market-search > input { flex: 1 1 160px; min-width: 0; }
+.market-doc-search-toggle { white-space: nowrap; }
+.market-doc-search-toggle[aria-pressed='true'] { background: var(--vscode-list-activeSelectionBackground); color: var(--vscode-list-activeSelectionForeground); }
+.market-doc-search-result { display: block; grid-column: 1 / -1; text-align: start; white-space: normal; overflow-wrap: anywhere; }
+.market-doc-search-result small { display: block; color: var(--vscode-descriptionForeground); margin-top: 3px; }
+.market-guide-section:last-child { min-height: min(420px, 65vh); }
+.market-card-open:focus-visible, .market-details-page :is(button, select, summary):focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 2px; }
+.market-details-page { container-type: inline-size; gap: 14px; padding-inline: clamp(14px, 4vw, 52px); }
+.market-details-page > * { width: 100%; max-width: 1120px; box-sizing: border-box; margin-inline: auto; flex-shrink: 0; }
+.market-details-top, .market-details-header, .market-details-actions, .market-details-tabs { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.market-details-top { justify-content: space-between; }
+.market-details-header .aura-market-item-icon { flex: none; }
+.market-details-identity { flex: 1; min-width: 0; }
+.market-details-identity h1 { font-size: 25px; line-height: 1.2; margin: 0 0 4px; overflow-wrap: anywhere; }
+.market-details-meta { color: var(--vscode-descriptionForeground); margin: 0; overflow-wrap: anywhere; }
+.market-details-tabs { border-bottom: 1px solid var(--aura-line); padding-bottom: 6px; }
+.market-details-tabs [aria-current='page'], .market-guide-toc [aria-current='location'] { background: var(--vscode-list-activeSelectionBackground); color: var(--vscode-list-activeSelectionForeground); }
+.market-guide-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; align-items: start; }
+.market-guide-side, .market-details-article, .market-guide-section { min-width: 0; }
+.market-guide-side { display: grid; gap: 8px; }
+.market-guide-search { width: 100%; box-sizing: border-box; min-width: 0; }
+.market-guide-toc summary { cursor: pointer; width: fit-content; padding: 4px; }
+.market-guide-toc button, .market-guide-matches button { display: block; width: 100%; min-width: 0; white-space: normal; text-align: start; overflow-wrap: anywhere; }
+.market-guide-matches small { display: block; margin-top: 3px; font-weight: normal; color: var(--vscode-descriptionForeground); }
+.market-guide-status { margin: 4px 0; }
+.market-details-article { line-height: 1.6; max-width: 76ch; overflow-wrap: anywhere; }
+.market-details-article > .aura-market-version + .aura-market-version { margin-top: 12px; }
+.market-guide-section { margin-bottom: 25px; }
+.market-guide-section h2 { margin: 0 0 9px; font-size: 17px; }
+.market-details-note { border-inline-start: 2px solid var(--vscode-focusBorder); padding-inline-start: 10px; color: var(--vscode-descriptionForeground); }
+.market-guide-section .aura-market-docs-body { font-size: 13px; }
+.market-guide-section pre { max-width: 100%; overflow: auto; white-space: pre; overflow-wrap: normal; }
+.market-guide-section table { display: block; overflow-x: auto; max-width: 100%; }
+.market-guide-copy { margin-top: 4px; }
+@container (min-width: 650px) {
+	.market-guide-grid { grid-template-columns: minmax(175px, 215px) minmax(0, 1fr); gap: 26px; }
+	.market-guide-side { position: sticky; top: 0; }
+}

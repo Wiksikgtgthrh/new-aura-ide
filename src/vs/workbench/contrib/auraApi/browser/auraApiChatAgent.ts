@@ -9,13 +9,19 @@
 import { localize } from '../../../../nls.js';
 import { MarkdownString } from '../../../../base/common/htmlContent.js';
 import { nullExtensionDescription } from '../../../services/extensions/common/extensions.js';
-import { AURA_READ_FILE_TOOL_ID, AURA_WRITE_FILE_TOOL_ID, AURA_LIST_FILES_TOOL_ID } from './auraApiTools.js';
+import { AURA_EDIT_FILE_TOOL_ID, AURA_HARNESS_TOOL_ID, AURA_LIST_FILES_TOOL_ID, AURA_OPEN_PROJECT_TOOL_ID, AURA_READ_FILE_TOOL_ID, AURA_SEARCH_TEXT_TOOL_ID, AURA_WRITE_FILE_TOOL_ID } from './auraApiTools.js';
 import { API_KEYS_VENDOR } from './auraApiChatProvider.js';
 import { toolContentToA11yString } from '../../chat/common/tools/languageModelToolsService.js';
 import { TerminalToolId } from '../../chat/common/tools/terminalToolIds.js';
 import { InternalFetchWebPageToolId } from '../../chat/common/tools/builtinTools/tools.js';
 import { generateUuid } from '../../../../base/common/uuid.js';
 import { AGENT_TEAM_SLASH_COMMAND, buildChatSystemPrompt, isAgentTeamTool, uniqueWireToolNames } from '../common/auraApiChatTools.js';
+import { composeRules, harnessCoreCandidates, homeRulesCandidates, projectRulesCandidates, type IRulesSource } from '../common/auraApiRules.js';
+import { IFileService } from '../../../../platform/files/common/files.js';
+import { IWorkspaceContextService } from '../../../../platform/workspace/common/workspace.js';
+import { IEnvironmentService } from '../../../../platform/environment/common/environment.js';
+import { ICommandService } from '../../../../platform/commands/common/commands.js';
+import { URI } from '../../../../base/common/uri.js';
 import type { CancellationToken } from '../../../../base/common/cancellation.js';
 import type { ILanguageModelsService, IChatMessage, IChatMessagePart, IChatResponseToolUsePart } from '../../chat/common/languageModels.js';
 import type { IChatAgentImplementation, IChatAgentRequest, IChatAgentResult, IChatAgentHistoryEntry } from '../../chat/common/participants/chatAgents.js';
@@ -35,8 +41,13 @@ export const AURA_CHAT_AGENT_ID = 'aura.chat';
  */
 export class AuraChatAgent implements IChatAgentImplementation {
 
-	/** Сколько раундов «модель → инструменты → модель» разрешено за один запрос. */
-	private static readonly MAX_TOOL_ROUNDS = 15;
+	/**
+	 * Сколько раундов «модель → инструменты → модель» разрешено за один запрос.
+	 * 15 было мало: обычная задача «посмотри проект, поправь файл, прогони тесты»
+	 * съедала лимит на разведке, и агент обрывался на середине с сообщением о шагах.
+	 * 60 — с запасом на длинную задачу, но всё ещё защита от бесконечного цикла.
+	 */
+	private static readonly MAX_TOOL_ROUNDS = 60;
 
 	/**
 	 * Встроенные инструменты, которые безопасно отдавать BYOK-модели.
@@ -53,15 +64,80 @@ export class AuraChatAgent implements IChatAgentImplementation {
 		AURA_READ_FILE_TOOL_ID,
 		AURA_WRITE_FILE_TOOL_ID,
 		AURA_LIST_FILES_TOOL_ID,
+		// open_project раньше не был в allowlist: модель не могла открыть папку и
+		// при просьбе «сделай сайт» создавала файлы мимо проводника.
+		AURA_OPEN_PROJECT_TOOL_ID,
+		AURA_SEARCH_TEXT_TOOL_ID,
+		AURA_EDIT_FILE_TOOL_ID,
+		AURA_HARNESS_TOOL_ID,
 	]);
 
 	constructor(
 		private readonly languageModels: ILanguageModelsService,
 		private readonly toolsService: ILanguageModelToolsService,
+		private readonly fileService: IFileService,
+		private readonly workspaceContext: IWorkspaceContextService,
+		private readonly environmentService: IEnvironmentService,
+		private readonly commandService: ICommandService,
 	) { }
 
+	/**
+	 * Правила для системного промпта: проект (AGENTS.md / copilot-instructions.md),
+	 * личные правила из домашней папки и ядро установленного харнесса.
+	 * Чтение не валит запрос: отсутствие файла — это норма, а не ошибка.
+	 */
+	private async loadRules(): Promise<{ rulesText?: string; harnessCore?: string }> {
+		const read = async (path: string): Promise<string | undefined> => {
+			try {
+				const content = await this.fileService.readFile(URI.file(path));
+				return content.value.toString();
+			} catch {
+				return undefined;
+			}
+		};
+		const readFirst = async (paths: string[]): Promise<{ path: string; text: string } | undefined> => {
+			for (const path of paths) {
+				const text = await read(path);
+				if (text && text.trim()) {
+					return { path, text };
+				}
+			}
+			return undefined;
+		};
+
+		const folder = this.workspaceContext.getWorkspace().folders[0]?.uri.fsPath;
+		const sources: IRulesSource[] = [];
+		for (const path of projectRulesCandidates(folder)) {
+			const found = await read(path);
+			if (found && found.trim()) {
+				sources.push({ label: `проект: ${path.split(/[\/]/).pop()}`, text: found });
+				break;
+			}
+		}
+		// userHome живёт в IEnvironmentService; в этой сборке он есть у конкретной
+		// реализации, поэтому ищем дом через appSettingsHome — он всегда рядом с ним.
+		const homePath = (this.environmentService as unknown as { userHome?: URI }).userHome?.fsPath;
+		const home = await readFirst(homeRulesCandidates(homePath));
+		if (home) {
+			sources.push({ label: 'личные правила владельца (~/AGENTS.md)', text: home.text });
+		}
+
+		// Ядро харнесса: путь отдаёт расширение, своего знания о ~/.agent-harness у ядра нет.
+		let harnessRoot: string | undefined;
+		try {
+			harnessRoot = await this.commandService.executeCommand('auraHarness.root') as string | undefined;
+		} catch {
+			harnessRoot = undefined;
+		}
+		const core = await readFirst(harnessCoreCandidates(harnessRoot));
+		return {
+			rulesText: composeRules(sources) || undefined,
+			harnessCore: core?.text?.trim() || undefined,
+		};
+	}
+
 	/** Инструменты для модели: allowlist встроенных + все внешние. */
-	private availableTools(modelId: string): { spec: Array<{ name: string; description: string; inputSchema: unknown }>; byName: Map<string, IToolData>; teamToolName?: string } {
+	private availableTools(modelId: string): { spec: Array<{ name: string; description: string; inputSchema: unknown }>; byName: Map<string, IToolData>; teamToolName?: string; harnessToolName?: string } {
 		const byName = new Map<string, IToolData>();
 		const modelMetadata = this.languageModels.lookupLanguageModel(modelId);
 		const tools: IToolData[] = [];
@@ -76,14 +152,17 @@ export class AuraChatAgent implements IChatAgentImplementation {
 		// отклоняют — и падал весь запрос, а не один инструмент.
 		const wireNames = uniqueWireToolNames(tools.map(tool => tool.toolReferenceName ?? tool.id));
 		let teamToolName: string | undefined;
+		let harnessToolName: string | undefined;
 		tools.forEach((tool, index) => {
 			byName.set(wireNames[index], tool);
 			if (isAgentTeamTool(tool)) { teamToolName = wireNames[index]; }
+			if (tool.id === AURA_HARNESS_TOOL_ID) { harnessToolName = wireNames[index]; }
 		});
 		return {
 			spec: tools.map((tool, index) => ({ name: wireNames[index], description: tool.modelDescription, inputSchema: tool.inputSchema })),
 			byName,
 			teamToolName,
+			harnessToolName,
 		};
 	}
 
@@ -154,7 +233,8 @@ export class AuraChatAgent implements IChatAgentImplementation {
 		}
 		messages.push({ role: 1 /* ChatMessageRole.User */, content: [{ type: 'text', value: request.message }] });
 
-		const { spec: toolSpecs, byName: toolsByName, teamToolName } = this.availableTools(modelId);
+		const { spec: toolSpecs, byName: toolsByName, teamToolName, harnessToolName } = this.availableTools(modelId);
+		const { rulesText, harnessCore } = await this.loadRules();
 		// Системная подсказка: без неё модель часто печатает код в чат вместо вызова инструментов.
 		// Список инструментов подставляется по факту запроса — иначе модель не знает ни про
 		// инструменты расширений (в том числе про команду агентов), ни про их настоящие имена.
@@ -163,7 +243,7 @@ export class AuraChatAgent implements IChatAgentImplementation {
 				role: 0 /* ChatMessageRole.System */,
 				content: [{
 					type: 'text',
-					value: buildChatSystemPrompt({ toolNames: toolSpecs.map(spec => spec.name), teamToolName }),
+					value: buildChatSystemPrompt({ toolNames: toolSpecs.map(spec => spec.name), teamToolName, harnessToolName, rulesText, harnessCore }),
 				}],
 			});
 		}
@@ -233,7 +313,30 @@ export class AuraChatAgent implements IChatAgentImplementation {
 				}
 				messages.push({ role: 1 /* ChatMessageRole.User */, content: resultParts });
 			}
-			progress([{ kind: 'markdownContent', content: new MarkdownString(localize('apiKeys.chatAgent.toolLimit', "\n\n_Достигнут лимит шагов агента — остановлено, чтобы не крутиться бесконечно._")) }]);
+			// Лимит — это не «конец задачи»: просим модель подвести итог по уже сделанному,
+			// не вызывая инструментов, иначе пользователь теряет результат всей работы.
+			progress([{ kind: 'markdownContent', content: new MarkdownString(localize('apiKeys.chatAgent.toolLimit', "\n\n_Достигнут лимит шагов ({0}). Подвожу итог по сделанному._", AuraChatAgent.MAX_TOOL_ROUNDS)) }]);
+			try {
+				messages.push({
+					role: 0 /* ChatMessageRole.System */,
+					content: [{ type: 'text', value: 'Лимит шагов исчерпан. Не вызывай больше инструментов: коротко отчитайся, что уже сделано, что осталось и что проверить. Если задача не завершена — прямо скажи это и назови следующий шаг.' }],
+				});
+				const summary = await this.languageModels.sendChatRequest(modelId, nullExtensionDescription.identifier, messages, { tools: [] }, token);
+				const streaming = (async () => {
+					for await (const part of summary.stream) {
+						const parts = Array.isArray(part) ? part : [part];
+						for (const item of parts) {
+							if (item.type === 'text') {
+								progress([{ kind: 'markdownContent', content: new MarkdownString(item.value) }]);
+							}
+						}
+					}
+				})();
+				const settled = new Promise<void>(resolve => { summary.result.then(() => resolve(), () => resolve()); });
+				await Promise.all([streaming, settled]);
+			} catch {
+				// Итог вспомогательный: если он не вышел, сделанное выше уже в чате.
+			}
 			return {};
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);

@@ -11,7 +11,9 @@ import { createDecorator } from '../../../../platform/instantiation/common/insta
 import { registerSingleton, InstantiationType } from '../../../../platform/instantiation/common/extensions.js';
 import { IStorageService, StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
 import { ISecretStorageService } from '../../../../platform/secrets/common/secrets.js';
-import { IRequestService, asText } from '../../../../platform/request/common/request.js';
+import { IRequestService, asText, isSuccess } from '../../../../platform/request/common/request.js';
+import { VSBuffer } from '../../../../base/common/buffer.js';
+import { listenStream } from '../../../../base/common/stream.js';
 import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
 import { ILogService } from '../../../../platform/log/common/log.js';
 import { Limiter } from '../../../../base/common/async.js';
@@ -167,6 +169,23 @@ export interface IAuraApiKeysService {
 	 * ключ из автовыбора, быстрый — возвращают: пинг-зонд `/models` такую модель не видит.
 	 */
 	reportChatLatency(keyId: string, firstTokenMs: number): void;
+	/**
+	 * Потоковый POST через службу запросов воркбенча (не `fetch` из renderer).
+	 * Renderer работает на origin `vscode-file://`, поэтому браузерный `fetch` к
+	 * OpenAI-совместимым эндпоинтам падает на CORS: без Access-Control-Allow-Origin
+	 * любой ключ получал «Сеть: Failed to fetch» и в чат не попадала ни одна модель.
+	 */
+	openChatStream(url: string, headers: Record<string, string>, body: string, token: CancellationToken): Promise<AuraChatStream>;
+}
+
+/** Результат потокового запроса: статус, первые байты ответа и сам поток. */
+export interface AuraChatStream {
+	status: number;
+	ok: boolean;
+	body: ReadableStream<Uint8Array>;
+	/** Прочитать ответ целиком (нужно для ошибок: тело ещё не отдано потоку). */
+	text(): Promise<string>;
+	close(): void;
 }
 
 /** Справочник популярных моделей для подсказок при добавлении ключей. */
@@ -181,7 +200,13 @@ export const POPULAR_MODELS: readonly string[] = [
 const STORAGE_KEYS = 'apiKeys.keys';
 const STORAGE_SELECTED = 'apiKeys.chat.selectedKeyId';
 const SECRET_PREFIX = 'apiKeys.key.';
-const HIGH_PING_MS = 3000;
+/**
+ * Пинг зонда `/models`, после которого ключ выводится из АВТОВЫБОРА, но остаётся
+ * доступен вручную. Порог нарочно высокий: рассуждающие модели (deepseek/o-серия)
+ * и удалённые шлюзы честно отвечают секундами, и при пороге 3 с живой ключ
+ * помечался «высокий пинг» и пропадал из чата — пользователь видел пустой пикер.
+ */
+const HIGH_PING_MS = 15000;
 const STORAGE_GROUPS = 'apiKeys.groups';
 /**
  * Прежние ключи хранилища и секретов (брендинг «auraApi»). Ключи и группы читаются как fallback,
@@ -523,7 +548,7 @@ export class AuraApiKeysService extends Disposable implements IAuraApiKeysServic
 				excludedHighPing,
 				excludedReason: excludedHighPing ? 'ping' : undefined,
 				health: 'ok', cooldownUntil: undefined,
-				error: excludedHighPing ? `Высокий пинг (${ping.ms} мс > ${HIGH_PING_MS} мс) — ключ исключён из использования`
+				error: excludedHighPing ? `Медленный ответ (пинг ${ping.ms} мс > ${HIGH_PING_MS} мс) — ключ вне автовыбора, но доступен вручную`
 					: modelsUnavailable ? 'Шлюз без /models — доступ подтверждён запросом к чату' : undefined,
 			});
 		} catch (e) {
@@ -879,6 +904,52 @@ export class AuraApiKeysService extends Disposable implements IAuraApiKeysServic
 
 	getSelectedKeyId(): string | undefined {
 		return this.readMigrated(STORAGE_SELECTED, LEGACY_STORAGE_SELECTED, '') || undefined;
+	}
+
+	/**
+	 * Стриминговый запрос через службу запросов воркбенча. Браузерный `fetch` из renderer
+	 * не годится: страница живёт на origin `vscode-file://`, и любой OpenAI-совместимый
+	 * эндпоинт без CORS-заголовков упирается в «Failed to fetch» ещё до ответа — ключи
+	 * вечно висели в красном «Ошибка», а чат оставался без моделей.
+	 *
+	 * Тело ответа читается «лениво»: SSE нужно отдавать по мере поступления, а ошибки
+	 * (401/429/5xx) — целиком, поэтому поток отдаётся вызывающему как ReadableStream.
+	 */
+	async openChatStream(url: string, headers: Record<string, string>, body: string, token: CancellationToken): Promise<AuraChatStream> {
+		// Отмена пользователем рвёт и запрос, и чтение потока: отдельный токен с мостом от родителя.
+		const cts = new CancellationTokenSource(token);
+		const context = await this.requestService.request({
+			type: 'POST',
+			url,
+			data: body,
+			headers,
+			callSite: 'auraApi.chat',
+		}, cts.token);
+
+		// Служба запросов отдаёт поток в терминах node-эмиттера, а не async-итератора:
+		// подписываемся через listenStream и отдаём чанки браузерному ReadableStream.
+		const textParts: VSBuffer[] = [];
+		const bodyStream = new ReadableStream<Uint8Array>({
+			start: controller => {
+				listenStream<VSBuffer>(context.stream, {
+					onData: chunk => {
+						textParts.push(chunk);
+						controller.enqueue(chunk.buffer.slice(0, chunk.byteLength));
+					},
+					onError: error => controller.error(error),
+					onEnd: () => controller.close(),
+				}, cts.token);
+			},
+			cancel: () => cts.cancel(),
+		});
+
+		return {
+			status: context.res.statusCode ?? 0,
+			ok: isSuccess(context),
+			body: bodyStream,
+			text: async () => new TextDecoder().decode(VSBuffer.concat(textParts).buffer),
+			close: () => { cts.cancel(); cts.dispose(); },
+		};
 	}
 }
 

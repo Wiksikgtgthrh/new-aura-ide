@@ -410,9 +410,7 @@ input:focus, textarea:focus, select:focus { border-color: var(--focus); box-shad
 .col-count.over { color: var(--vscode-editorWarning-foreground); }
 .col-menu-btn { margin-left: auto; opacity: 0; transition: opacity var(--dur-2) var(--ease-out); }
 .column:hover .col-menu-btn, .column:focus-within .col-menu-btn { opacity: 1; }
-.column-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: var(--sp-2); padding: var(--sp-2); }
-.column-body::after { content: ''; display: none; height: 46px; border-radius: var(--r-card); background: color-mix(in srgb, var(--vscode-foreground) 8%, transparent); }
-.column.drop-hint .column-body::after { display: block; }
+.column-body { position: relative; flex: 1 1 auto; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: var(--sp-2); padding: var(--sp-2); }
 .column.collapsed .column-body { display: none; }
 .board-empty { flex: 1 1 auto; display: flex; flex-direction: column; align-items: center; gap: var(--sp-2); padding-top: var(--sp-6); text-align: center; }
 .board-empty svg { width: 32px; height: 32px; opacity: .4; }
@@ -455,7 +453,7 @@ input:focus, textarea:focus, select:focus { border-color: var(--focus); box-shad
 .subtask-more { font-size: 10.5px; color: var(--muted); }
 .chip.progress { font-size: 10.5px; padding: 1px 7px; background: color-mix(in srgb, var(--vscode-foreground) 10%, transparent); color: var(--muted); font-variant-numeric: tabular-nums; }
 .task-form textarea { width: 100%; min-height: 54px; resize: vertical; }
-.task-placeholder { border-radius: var(--r-card); background: color-mix(in srgb, var(--vscode-foreground) 8%, transparent); }
+.task-placeholder { position: absolute; top: 0; inset-inline: var(--sp-2); height: 2px; z-index: 2; border-radius: 2px; background: var(--vscode-focusBorder, var(--accent)); pointer-events: none; }
 /* Дата-контролы: системный индикатор календаря в тёмной теме почти чёрный —
    прячем его и рисуем свой в акцентном цвете, клик проходит сквозь иконку в индикатор. */
 .date-field { position: relative; display: flex; align-items: center; }
@@ -1849,6 +1847,13 @@ function mount(html) {
 }
 
 function render() {
+	if (mouseDrag) {
+		if (route === 'board' && state?.signedIn && state.board && state.teamId === mouseDrag.teamId && canEditBoard()) {
+			mouseDrag.needsRender = true;
+			return;
+		}
+		cleanupDrag(false);
+	}
 	// До перерисовки снимаем геометрию: после mount карточки доезжают до новых
 	// мест (переезд при dnd, broadcast сервера), а счётчики колонок прокручиваются.
 	const beforeRects = captureTaskRects();
@@ -2470,20 +2475,8 @@ try { boardFilter = JSON.parse('__INITIAL_FILTER__'); } catch { boardFilter = nu
 function overdueCount(board) {
 	return (board?.tasks ?? []).filter((t) => t.dueAt && t.status !== 'done' && new Date(t.dueAt).getTime() < Date.now()).length;
 }
-/* ---------- Общий модуль жестов (доска) ---------- */
-// Карточка, перед которой вставится перетаскиваемая (по вертикальной позиции курсора).
-function insertAfterPoint(col, clientY, excludeId) {
-	const els = [...col.querySelectorAll('.task')].filter((el) => el.dataset.task !== excludeId);
-	return els.reduce((closest, el) => {
-		const box = el.getBoundingClientRect();
-		const offset = clientY - box.top - box.height / 2;
-		if (offset < 0 && offset > closest.offset) { return { offset, el }; }
-		return closest;
-	}, { offset: Number.NEGATIVE_INFINITY, el: null }).el;
-}
-
 /* ---------- Доска задач: взаимодействия, drag & drop, клавиатура ---------- */
-let dragId = null;
+let mouseDrag = null;
 let kbDrag = null;
 let detailOpenId = null;
 
@@ -2551,6 +2544,7 @@ function playCountRolls(before) {
 // Точечное обновление: перерисовываем доску, не трогая тулбар — фокус в поиске сохраняется.
 function applyBoard() {
 	if (route !== 'board' || !state?.board) { return; }
+	if (mouseDrag) { mouseDrag.needsRender = true; return; }
 	const host = document.getElementById('boardHost');
 	if (!host) { return; }
 	const keepInlineFocus = inlineFocusInForm();
@@ -2592,7 +2586,7 @@ function wireBoardInteractions() {
 		});
 		card.addEventListener('keydown', onCardKey);
 		card.addEventListener('dragstart', onCardDragStart);
-		card.addEventListener('dragend', cleanupDrag);
+		card.addEventListener('dragend', () => cleanupDrag());
 	});
 	document.querySelectorAll('[data-menu-task]').forEach((btn) => btn.addEventListener('click', (e) => { e.stopPropagation(); openQuickActions(btn.dataset.menuTask, btn); }));
 	document.querySelectorAll('[data-agent-task]').forEach((btn) => btn.addEventListener('click', async (e) => {
@@ -2626,7 +2620,7 @@ function onCardKey(e) {
 		else if (e.key.startsWith('Arrow')) { e.preventDefault(); moveKeyboard(card, e.key); }
 		return;
 	}
-	if (space) { e.preventDefault(); startKeyboardDrag(card); }
+	if (space && !mouseDrag) { e.preventDefault(); startKeyboardDrag(card); }
 	else if (e.key === 'Enter') { e.preventDefault(); openTaskDetails(id); }
 	else if (e.key === 'Delete' || e.key === 'Backspace') {
 		const task = state.board?.tasks.find((t) => t.id === id);
@@ -2707,12 +2701,13 @@ function moveTask(id, toStatus, orderedIds) {
 /* ---------- Мышиный drag & drop ---------- */
 function onCardDragStart(e) {
 	const card = e.currentTarget;
-	if (!canEditBoard()) { e.preventDefault(); return; }
-	dragId = card.dataset.task;
+	if (!canEditBoard() || kbDrag || !card.dataset.task || card.classList.contains('pending')) { e.preventDefault(); return; }
+	cleanupDrag(false);
+	mouseDrag = { id: card.dataset.task, card, teamId: state.teamId, columns: new WeakMap(), frame: null };
 	card.classList.add('dragging');
 	if (!e.dataTransfer) { return; }
 	e.dataTransfer.effectAllowed = 'move';
-	try { e.dataTransfer.setData('text/plain', dragId); } catch { /* окружение только читает */ }
+	try { e.dataTransfer.setData('text/plain', mouseDrag.id); } catch { /* окружение только читает */ }
 	const rect = card.getBoundingClientRect();
 	if (!rect.width || typeof e.dataTransfer.setDragImage !== 'function') { return; }
 	const ghost = card.cloneNode(true);
@@ -2722,76 +2717,118 @@ function onCardDragStart(e) {
 	ghost.style.top = '-1000px';
 	ghost.style.left = '0';
 	document.body.appendChild(ghost);
+	mouseDrag.ghost = ghost;
 	try { e.dataTransfer.setDragImage(ghost, 20, 20); } catch { /* без превью */ }
 	setTimeout(() => ghost.remove(), 0);
 }
-function cleanupDrag() {
-	dragId = null;
-	document.querySelectorAll('.task').forEach((el) => el.classList.remove('dragging'));
-	document.querySelectorAll('.column').forEach((el) => el.classList.remove('drag-over', 'drop-hint', 'wip-warn'));
-	document.querySelectorAll('.task-placeholder').forEach((el) => el.remove());
-	document.querySelectorAll('.drag-ghost').forEach((el) => el.remove());
+function clearDragTarget(drag) {
+	drag.target?.column.classList.remove('drag-over', 'drop-hint', 'wip-warn');
+	drag.marker?.remove();
+	drag.target = null;
+	drag.markerY = undefined;
+}
+function cleanupDrag(flush = true) {
+	const drag = mouseDrag;
+	if (!drag) { return; }
+	mouseDrag = null;
+	if (drag.frame !== null) { cancelAnimationFrame(drag.frame); }
+	drag.card.classList.remove('dragging');
+	drag.ghost?.remove();
+	clearDragTarget(drag);
+	if (flush && drag.needsRender) { render(); }
+}
+function dragColumn(drag, body) {
+	let target = drag.columns.get(body);
+	if (!target) {
+		const column = body.closest('.column');
+		const cards = [...body.children].filter((el) => el.matches('.task[data-task]:not(.pending)') && el !== drag.card);
+		target = { body, column, cards, status: column.dataset.status };
+		drag.columns.set(body, target);
+	}
+	return target;
+}
+function dragBlocked(target, drag) {
+	const wip = Number(wipLimits[target.status]) || 0;
+	if (!wip) { return false; }
+	if (target.countState !== state.board) {
+		target.countState = state.board;
+		target.count = state.board.tasks.filter((task) => task.status === target.status && task.id !== drag.id).length;
+	}
+	return target.count >= wip;
+}
+function dropSlot(target, clientY) {
+	const { body, cards } = target;
+	if (!cards.length || !Number.isFinite(clientY)) { return cards.length; }
+	// Offset coordinates ignore FLIP transforms and remain ordered even during scroll.
+	const y = clientY - body.getBoundingClientRect().top - body.clientTop + body.scrollTop;
+	let lo = 0;
+	let hi = cards.length;
+	while (lo < hi) {
+		const mid = (lo + hi) >>> 1;
+		const card = cards[mid];
+		if (y < card.offsetTop + card.offsetHeight / 2) { hi = mid; } else { lo = mid + 1; }
+	}
+	return lo;
+}
+function paintDragTarget(drag) {
+	drag.frame = null;
+	if (mouseDrag !== drag || !drag.hover?.body.isConnected) { return; }
+	const { target, clientY, blocked } = drag.hover;
+	if (target !== drag.target || blocked !== drag.blocked) {
+		clearDragTarget(drag);
+		drag.target = target;
+		drag.blocked = blocked;
+		target.column.classList.add(...(blocked ? ['wip-warn'] : ['drag-over', 'drop-hint']));
+	}
+	if (blocked) { return; }
+	const index = dropSlot(target, clientY);
+	const next = target.cards[index];
+	const last = target.cards[index - 1];
+	const y = next ? next.offsetTop - 3 : last ? last.offsetTop + last.offsetHeight + 2 : 8;
+	if (y === drag.markerY) { return; }
+	if (!drag.marker) {
+		drag.marker = document.createElement('div');
+		drag.marker.className = 'task-placeholder';
+		drag.marker.setAttribute('aria-hidden', 'true');
+	}
+	drag.markerY = y;
+	drag.marker.style.transform = `translateY(${Math.max(0, y)}px)`;
+	if (drag.marker.parentElement !== target.body) { target.body.appendChild(drag.marker); }
 }
 function onColumnDragOver(e) {
-	if (!dragId || !canEditBoard()) { return; }
+	const drag = mouseDrag;
+	if (!drag || !canEditBoard()) { return; }
 	e.preventDefault();
 	const body = e.currentTarget;
-	const column = body.closest('.column');
-	const wip = Number(wipLimits[column?.dataset.status]) || 0;
-	const count = [...body.querySelectorAll('.task')].filter((el) => el.dataset.task !== dragId).length;
-	const blocked = Boolean(wip) && count >= wip;
+	const target = dragColumn(drag, body);
+	const blocked = dragBlocked(target, drag);
 	if (e.dataTransfer) { e.dataTransfer.dropEffect = blocked ? 'none' : 'move'; }
-	document.querySelectorAll('.column').forEach((el) => el.classList.remove('drag-over', 'drop-hint', 'wip-warn'));
-	column.classList.add(blocked ? 'wip-warn' : 'drag-over');
-	if (!blocked) { column.classList.add('drop-hint'); }
-	// Плейсхолдер: раздвигаем соседей на место будущего дропа (FLIP 120 мс на каждый
-	// сдвиг — соседи едут, а не прыгают).
-	let ph = document.querySelector('.task-placeholder');
-	const isNew = !ph;
-	if (isNew) { ph = document.createElement('div'); ph.className = 'task-placeholder'; }
-	const source = [...document.querySelectorAll('.task')].find((el) => el.dataset.task === dragId);
-	const height = source ? source.getBoundingClientRect().height : 56;
-	if (!isNew && ph.parentElement) { ph.style.height = height + 'px'; }
-	const after = insertAfterPoint(body, e.clientY, dragId);
-	const addBtn = body.querySelector('.add-task-inline');
-	const insert = () => {
-		if (after) { body.insertBefore(ph, after); } else if (addBtn) { body.insertBefore(ph, addBtn); } else { body.appendChild(ph); }
-	};
-	flip(document.querySelector('.board'), insert, 120);
-	if (isNew) {
-		ph.style.height = height + 'px';
-		if (typeof ph.animate === 'function' && !prefersReducedMotion()) {
-			ph.animate([{ height: '0px', opacity: 0 }, { height: height + 'px', opacity: 1 }], { duration: 160, easing: 'cubic-bezier(.2, 0, 0, 1)' });
-		}
-	}
+	drag.hover = { body, target, clientY: e.clientY, blocked };
+	if (drag.frame === null) { drag.frame = requestAnimationFrame(() => paintDragTarget(drag)); }
 }
 function onColumnDragLeave(e) {
+	const drag = mouseDrag;
+	if (!drag) { return; }
 	const body = e.currentTarget;
-	if (e.relatedTarget && body.contains(e.relatedTarget)) { return; }
-	body.closest('.column')?.classList.remove('drag-over', 'drop-hint', 'wip-warn');
+	if (e.relatedTarget instanceof Node && body.contains(e.relatedTarget)) { return; }
+	if (drag.hover?.body === body) { drag.hover = null; }
+	if (drag.target?.body === body) { clearDragTarget(drag); }
 }
 function onColumnDrop(e) {
+	const drag = mouseDrag;
+	if (!drag) { return; }
 	e.preventDefault();
-	if (!dragId || !canEditBoard()) { cleanupDrag(); return; }
-	const body = e.currentTarget;
-	const status = body.closest('.column')?.dataset.status;
-	const wip = Number(wipLimits[status]) || 0;
-	const count = [...body.querySelectorAll('.task')].filter((el) => el.dataset.task !== dragId).length;
-	if (wip && count >= wip) { toast(T('wipExceeded'), 'err'); cleanupDrag(); render(); return; }
-	const ph = document.querySelector('.task-placeholder');
-	const ids = [...body.querySelectorAll('.task')].filter((el) => el.dataset.task !== dragId).map((el) => el.dataset.task);
-	let insertAt = ids.length;
-	if (ph && ph.parentElement === body) {
-		let seen = 0;
-		for (const child of [...body.children]) {
-			if (child === ph) { insertAt = seen; break; }
-			if (child.classList?.contains('task') && child.dataset.task !== dragId) { seen++; }
-		}
-	}
-	ids.splice(insertAt, 0, dragId);
-	const id = dragId;
-	cleanupDrag();
-	moveTask(id, status, ids);
+	if (!canEditBoard() || !state.board?.tasks.some((task) => task.id === drag.id)) { cleanupDrag(); return; }
+	const target = dragColumn(drag, e.currentTarget);
+	if (dragBlocked(target, drag)) { toast(T('wipExceeded'), 'err'); cleanupDrag(); return; }
+	const ids = target.cards.map((card) => card.dataset.task);
+	const index = dropSlot(target, Number.isFinite(e.clientY) ? e.clientY : drag.hover?.clientY);
+	ids.splice(index, 0, drag.id);
+	const current = [...target.body.children].filter((el) => el.matches('.task[data-task]:not(.pending)')).map((el) => el.dataset.task);
+	if (ids.length === current.length && ids.every((id, i) => id === current[i])) { cleanupDrag(); return; }
+	const liveIds = new Set(state.board.tasks.filter((task) => task.status === target.status || task.id === drag.id).map((task) => task.id));
+	cleanupDrag(false);
+	moveTask(drag.id, target.status, ids.filter((id) => liveIds.has(id)));
 }
 /* ---------- Создание задачи инлайн (серия без мыши) ---------- */
 // Черновик живёт вне DOM: доска перерисовывается на каждый broadcast, и без этого

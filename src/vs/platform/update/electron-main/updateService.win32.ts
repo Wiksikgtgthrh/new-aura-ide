@@ -6,7 +6,7 @@
 import { ChildProcess, spawn } from 'child_process';
 import { app } from 'electron';
 import { unlinkSync, writeFileSync } from 'fs';
-import { mkdir, readFile, unlink } from 'fs/promises';
+import { copyFile, mkdir, readdir, readFile, symlink, unlink } from 'fs/promises';
 import { release, tmpdir } from 'os';
 import { Delayer, ProcessTimeRunOnceScheduler, timeout } from '../../../base/common/async.js';
 import { VSBuffer } from '../../../base/common/buffer.js';
@@ -126,7 +126,14 @@ export class Win32UpdateService extends AbstractUpdateService implements IRelaun
 	protected override async initialize(): Promise<void> {
 		if (this.productService.win32VersionedUpdate) {
 			const cachePath = await this.cachePath;
-			app.setPath('appUpdate', cachePath);
+			// 'appUpdate' — путь из патченного Electron Microsoft; в официальной сборке
+			// его нет, и setPath бросает исключение ещё до старта окна. Сам сервис
+			// работает через свой cachePath, поэтому отсутствие пути не критично.
+			try {
+				app.setPath('appUpdate', cachePath);
+			} catch {
+				this.logService.trace(`update#initialize - 'appUpdate' path unsupported in this Electron build, using ${cachePath}`);
+			}
 			await this.unlink(path.join(cachePath, 'session-ending.flag'));
 		}
 
@@ -212,6 +219,55 @@ export class Win32UpdateService extends AbstractUpdateService implements IRelaun
 			});
 			child.once('exit', () => resolve());
 		});
+
+		// `inno_updater --gc` — бинарник Microsoft для патченного Electron: он вычищает из
+		// корня установки всё, что не exe, не папка версии и не bin. Наш Electron
+		// официальный и ищет `icudtl.dat`, `*.pak`, `*.dll`, `locales` и `resources\app`
+		// именно в корне, поэтому после gc их надо вернуть, иначе приложение падает:
+		// [ERROR:base\i18n\icu_util.cc:232] Invalid file descriptor to ICU data received.
+		await this.restoreElectronRoot(exeDir, versionedResourcesFolder);
+	}
+
+	/** Возвращает в корень установки файлы Electron, удалённые `inno_updater --gc`. */
+	private async restoreElectronRoot(exeDir: string, versionedResourcesFolder: string): Promise<void> {
+		const versioned = path.join(exeDir, versionedResourcesFolder);
+		try {
+			for (const entry of await readdir(versioned, { withFileTypes: true })) {
+				const source = path.join(versioned, entry.name);
+				const target = path.join(exeDir, entry.name);
+				if (entry.isDirectory()) {
+					continue; // locales и resources обрабатываем отдельно
+				}
+				if (entry.name.toLowerCase().endsWith('.exe')) {
+					continue;
+				}
+				await copyFile(source, target).catch(() => undefined);
+			}
+
+			// locales\*.pak
+			const localesSource = path.join(versioned, 'locales');
+			const localesTarget = path.join(exeDir, 'locales');
+			await mkdir(localesTarget, { recursive: true });
+			for (const entry of await readdir(localesSource, { withFileTypes: true }).catch(() => [])) {
+				if (entry.isFile()) {
+					await copyFile(path.join(localesSource, entry.name), path.join(localesTarget, entry.name)).catch(() => undefined);
+				}
+			}
+
+			// resources\default_app.asar + junction resources\app → папка версии
+			const resourcesTarget = path.join(exeDir, 'resources');
+			await mkdir(resourcesTarget, { recursive: true });
+			await copyFile(path.join(versioned, 'resources', 'default_app.asar'), path.join(resourcesTarget, 'default_app.asar')).catch(() => undefined);
+
+			const appLink = path.join(resourcesTarget, 'app');
+			const appTarget = path.join(versioned, 'resources', 'app');
+			const linkExists = await readdir(resourcesTarget).then(names => names.includes('app')).catch(() => false);
+			if (!linkExists) {
+				await symlink(appTarget, appLink, 'junction').catch(err => this.logService.error('update#restoreElectronRoot - junction failed', err));
+			}
+		} catch (err) {
+			this.logService.error('update#restoreElectronRoot - failed', err);
+		}
 	}
 
 	protected buildUpdateFeedUrl(quality: string, commit: string, options?: IUpdateURLOptions): string | undefined {

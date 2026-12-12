@@ -71,7 +71,11 @@ export class ExtHostLocalizationService implements ExtHostLocalizationShape {
 		let contents: { [key: string]: string } | undefined;
 		const bundleUri = await this.getBundleLocation(extension);
 		if (!bundleUri) {
-			this.logService.error(`No bundle location found for extension ${extension.identifier.value}`);
+			// Встроенные расширения форка (aura-team, aura-harness, aura-kotlin…) не
+			// входят в языковые пакеты, которые поставляет Microsoft: перевода для них
+			// просто нет. Раньше это писали как error, и на каждый старт в журнале
+			// появлялась ошибка, хотя расширение работает на английских строках.
+			this.logService.trace(`No localization bundle for extension ${extension.identifier.value}; using default strings`);
 			return;
 		}
 

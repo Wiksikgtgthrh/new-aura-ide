@@ -40,6 +40,8 @@ export interface IAuraMarketText {
 	readonly segmentPlugins: string;
 	readonly segmentSkillsets: string;
 	readonly skillsetBadge: string;
+	readonly statusInstalled: string;
+	readonly statusDisabled: string;
 	readonly empty: string;
 	readonly install: string;
 	readonly enable: string;
@@ -72,6 +74,8 @@ const MARKET_TEXT_RU: IAuraMarketText = {
 	segmentPlugins: 'Плагины',
 	segmentSkillsets: 'Наборы скилов',
 	skillsetBadge: 'Набор скилов',
+	statusInstalled: 'Установлен',
+	statusDisabled: 'Отключён',
 	empty: 'Ничего не найдено.',
 	install: 'Установить',
 	enable: 'Включить',
@@ -104,6 +108,8 @@ const MARKET_TEXT_EN: IAuraMarketText = {
 	segmentPlugins: 'Plugins',
 	segmentSkillsets: 'Skill sets',
 	skillsetBadge: 'Skill set',
+	statusInstalled: 'Installed',
+	statusDisabled: 'Disabled',
 	empty: 'Nothing found.',
 	install: 'Install',
 	enable: 'Enable',

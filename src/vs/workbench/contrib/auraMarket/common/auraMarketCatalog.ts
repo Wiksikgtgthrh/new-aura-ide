@@ -85,7 +85,7 @@ export const AURA_MARKET_ITEMS: IAuraMarketItem[] = [
 		size: '≈ 150 КБ',
 		sizeNote: 'Kotlin Language Server докачивается при первом открытии .kt (~83 МБ, или включите offline-комплект в сборку); toolchain (JDK 11+ + Android SDK) — до 6 ГБ, если ещё не установлен.',
 		docs: [
-			'Aura Kotlin & Android — полноценная разработка Kotlin/Android в Aura IDE.',
+			'Kotlin & Android — полноценная разработка Kotlin/Android в IDE.',
 			'',
 			'#### Быстрый старт',
 			'',
@@ -109,7 +109,7 @@ export const AURA_MARKET_ITEMS: IAuraMarketItem[] = [
 				changelog: [
 					'Адаптивный порог медленного ключа: медианы первого токена и сравнение с лучшим ключом вместо фиксированных миллисекунд',
 					'Живой замер первого токена, переключение на быстрый ключ и таймауты молчания: длинная задача больше не блокируется молчащим эндпоинтом',
-					'Плагин и вкладка переименованы: «Aura API» → «API Keys» (вкладка — «API»)',
+					'Менеджер ключей называется «API Keys», его вкладка — «API»',
 				]
 			},
 			{
@@ -368,7 +368,7 @@ export const AURA_MARKET_ITEMS: IAuraMarketItem[] = [
 				version: '2.3.0',
 				date: '2026-10-05',
 				changelog: [
-					'Харнесс встроен в Aura IDE: автоустановка в ~/.agent-harness при первом запуске',
+					'Харнесс встроен в IDE: автоустановка в ~/.agent-harness при первом запуске',
 					'Связка с LangGraph Orchestrator: инструменты harness.* и канбан очереди задач',
 					'orchestrator.mjs: команда reopen возвращает задачу из failed/cancelled в очередь',
 				]

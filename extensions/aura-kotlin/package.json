@@ -147,7 +147,7 @@
 			{ "command": "auraKotlin.java.restartLsp", "title": "%command.javaRestartLsp%", "category": "Java" },
 			{ "command": "auraKotlin.java.organizeImports", "title": "%command.javaOrganizeImports%", "category": "Java" },
 			{ "command": "auraKotlin.java.installLsp", "title": "%command.javaInstallLsp%", "category": "Java" },
-			{ "command": "auraKotlin.java.downloadSources", "title": "%command.javaDownloadSources%", "category": "Aura Kotlin" }
+			{ "command": "auraKotlin.java.downloadSources", "title": "%command.javaDownloadSources%", "category": "Kotlin" }
 		],
 		"problemMatchers": [{
 			"name": "aura-kotlinc",
@@ -178,7 +178,7 @@
 		}],
 		"debuggers": [{
 			"type": "kotlin",
-			"label": "Kotlin (Aura)",
+			"label": "Kotlin",
 			"languages": ["kotlin", "java"],
 			"configurationAttributes": {
 				"launch": {
@@ -204,10 +204,10 @@
 				}
 			},
 			"configurationSnippets": [{
-				"label": "Kotlin (Aura): Debug active file",
+				"label": "Kotlin: Debug active file",
 				"body": { "type": "kotlin", "request": "launch", "name": "Debug active file", "program": "${file}" }
 			}, {
-				"label": "Kotlin (Aura): Run Android App (F5)",
+				"label": "Kotlin: Run Android App (F5)",
 				"body": { "type": "kotlin", "request": "launch", "name": "Run Android App" }
 			}]
 		}]

@@ -18,10 +18,15 @@ export const AURA_READ_FILE_TOOL_ID = 'aura_readFile';
 export const AURA_WRITE_FILE_TOOL_ID = 'aura_writeFile';
 export const AURA_LIST_FILES_TOOL_ID = 'aura_listFiles';
 export const AURA_OPEN_PROJECT_TOOL_ID = 'aura_openProject';
+export const AURA_SEARCH_TEXT_TOOL_ID = 'aura_searchText';
+export const AURA_EDIT_FILE_TOOL_ID = 'aura_editFile';
+export const AURA_HARNESS_TOOL_ID = 'aura_harness';
 
 /** Инструменты не должны выходить за пределы рабочих папок и тонуть в служебных каталогах. */
 const IGNORED_DIRS = new Set(['node_modules', '.git', 'out', 'dist', '.vscode-test']);
 const MAX_FILE_READ_BYTES = 100 * 1024;
+const MAX_SEARCH_RESULTS = 300;
+const MAX_SEARCH_FILE_BYTES = 512 * 1024;
 const MAX_LIST_ENTRIES = 400;
 
 /** Резолвит относительный путь модели в URI внутри рабочей папки. Пути вне workspace запрещены. */
@@ -217,7 +222,9 @@ export class AuraListFilesTool implements IToolImpl {
 
 	async invoke(invocation: IToolInvocation, _countTokens: CountTokensCallback, _progress: ToolProgress, _token: CancellationToken): Promise<IToolResult> {
 		const uri = resolveWorkspacePath(this.workspaceContext, (invocation.parameters as { path?: string }).path ?? '.');
-		const stat = await this.fileService.resolve(uri).catch(() => undefined);
+		// resolve({ resolveMetadata: false }) отдаёт список детей: у простого resolve()
+		// children нет, и листинг всегда приходил пустым даже для папки с файлами.
+		const stat = await this.fileService.resolve(uri, { resolveMetadata: false }).catch(() => undefined);
 		if (!stat?.isDirectory) {
 			throw new Error(localize('apiKeys.tools.dirNotFound', "Папка не найдена: {0}", (invocation.parameters as { path?: string }).path ?? '.'));
 		}
@@ -228,5 +235,197 @@ export class AuraListFilesTool implements IToolImpl {
 			lines.push(child.isDirectory ? `${child.name}/` : child.name);
 		}
 		return { content: [{ kind: 'text', value: lines.join('\n') || '(пустая папка)' }] };
+	}
+}
+
+/**
+ * Поиск по тексту проекта: без него модель либо «угадывает» путь к файлу, либо
+ * просит открыть настройки грипом из терминала — а на большом проекте и то и другое дорого.
+ * Отдаёт `path:line: текст` по совпадениям, с ограничением числа результатов.
+ */
+export class AuraSearchTextTool implements IToolImpl {
+	static readonly data: IToolData = {
+		id: AURA_SEARCH_TEXT_TOOL_ID,
+		toolReferenceName: 'search_text',
+		displayName: localize('apiKeys.tools.searchText', "Search Text"),
+		userDescription: localize('apiKeys.tools.searchTextUser', "Ищет строку или регулярку по файлам проекта"),
+		modelDescription: 'Search for a literal string or regular expression across text files in the workspace. Use it to find where something is defined or used before reading or editing files. Returns matches as "path:line: text". Skips node_modules, .git, build outputs and binary files. Limit results with "max_results" (default 60).',
+		source: ToolDataSource.Internal,
+		canBeReferencedInPrompt: true,
+		inputSchema: {
+			type: 'object',
+			properties: {
+				query: { type: 'string', description: 'Text to find. Plain text by default; set is_regex to use a JavaScript regular expression.' },
+				is_regex: { type: 'boolean', description: 'Treat query as a regular expression (case-insensitive).' },
+				path: { type: 'string', description: 'Optional subfolder to search in, relative to the workspace root.' },
+				max_results: { type: 'number', description: 'Maximum number of matches to return (default 60, max 300).' },
+			},
+			required: ['query'],
+		},
+	};
+
+	constructor(
+		@IFileService private readonly fileService: IFileService,
+		@IWorkspaceContextService private readonly workspaceContext: IWorkspaceContextService,
+	) { }
+
+	async invoke(invocation: IToolInvocation, _countTokens: CountTokensCallback, _progress: ToolProgress, _token: CancellationToken): Promise<IToolResult> {
+		const params = invocation.parameters as { query?: string; is_regex?: boolean; path?: string; max_results?: number };
+		const query = (params.query ?? '').trim();
+		if (!query) {
+			throw new Error(localize('apiKeys.tools.noQuery', "Параметр query обязателен."));
+		}
+		const limit = Math.min(Math.max(params.max_results ?? MAX_SEARCH_RESULTS, 1), MAX_SEARCH_RESULTS);
+		let matcher: (line: string) => boolean;
+		try {
+			const re = params.is_regex ? new RegExp(query, 'i') : undefined;
+			matcher = re ? (line => re.test(line)) : (line => line.toLowerCase().includes(query.toLowerCase()));
+		} catch (error) {
+			throw new Error(localize('apiKeys.tools.badRegex', "Некорректная регулярка «{0}»: {1}", query, error instanceof Error ? error.message : String(error)));
+		}
+
+		const root = resolveWorkspacePath(this.workspaceContext, params.path ?? '.');
+		const results: string[] = [];
+		let scanned = 0;
+		let truncated = false;
+
+		// Обход вручную: SearchService в воркбенче завязан на провайдеры и индексы,
+		// а агенту нужен предсказуемый ответ даже на папке без индексации.
+		const queue: URI[] = [root];
+		while (queue.length > 0 && !truncated) {
+			const dir = queue.shift()!;
+			const stat = await this.fileService.resolve(dir, { resolveMetadata: false }).catch(() => undefined);
+			if (!stat?.isDirectory) { continue; }
+			for (const child of stat.children ?? []) {
+				if (truncated) { break; }
+				if (child.isDirectory) {
+					if (!IGNORED_DIRS.has(child.name)) { queue.push(child.resource); }
+					continue;
+				}
+				// Бинарные и огромные файлы пропускаем: поиск по ним — пустая трата контекста.
+				const size = (child as { size?: number }).size ?? 0;
+				if (size > MAX_SEARCH_FILE_BYTES) { continue; }
+				scanned++;
+				const text = await this.fileService.readFile(child.resource).then(c => c.value.toString()).catch(() => undefined);
+				if (text === undefined || text.includes('\u0000')) { continue; }
+				const relative = child.resource.path.replace(root.path.endsWith('/') ? root.path : `${root.path}/`, '');
+				const lines = text.split(/\r?\n/);
+				for (let i = 0; i < lines.length; i++) {
+					if (!matcher(lines[i])) { continue; }
+					results.push(`${relative}:${i + 1}: ${lines[i].trim().slice(0, 240)}`);
+					if (results.length >= limit) { truncated = true; break; }
+				}
+			}
+		}
+
+		if (!results.length) {
+			return { content: [{ kind: 'text', value: localize('apiKeys.tools.noMatches', "Совпадений не найдено (просмотрено файлов: {0}).", scanned) }] };
+		}
+		const tail = truncated ? `\n… [остановлено на ${limit} совпадениях — сузьте запрос или папку]` : '';
+		return { content: [{ kind: 'text', value: results.join('\n') + tail }] };
+	}
+}
+
+/**
+ * Точечная правка файла. `write_file` перезаписывает файл целиком — на 800-строчном
+ * файле модель норовит «дописать» по памяти и потерять остальное. Здесь меняется
+ * ровно указанный фрагмент, а несовпадение честно сообщается модели, чтобы она
+ * перечитала файл, а не гадала.
+ */
+export class AuraEditFileTool implements IToolImpl {
+	static readonly data: IToolData = {
+		id: AURA_EDIT_FILE_TOOL_ID,
+		toolReferenceName: 'edit_file',
+		displayName: localize('apiKeys.tools.editFile', "Edit File"),
+		userDescription: localize('apiKeys.tools.editFileUser', "Меняет фрагмент файла, не переписывая его целиком"),
+		modelDescription: 'Replace an exact fragment of an existing file. Provide "old_text" copied from the current file content (read_file first) and "new_text" to put in its place. old_text must occur exactly once — include surrounding lines to make it unique. Use this for edits to existing files; use write_file only to create files or fully rewrite very small ones.',
+		source: ToolDataSource.Internal,
+		canBeReferencedInPrompt: true,
+		inputSchema: {
+			type: 'object',
+			properties: {
+				path: { type: 'string', description: 'File path relative to the workspace root.' },
+				old_text: { type: 'string', description: 'Exact fragment to replace, copied verbatim from the file.' },
+				new_text: { type: 'string', description: 'Replacement text. Empty string deletes the fragment.' },
+			},
+			required: ['path', 'old_text', 'new_text'],
+		},
+	};
+
+	constructor(
+		@IFileService private readonly fileService: IFileService,
+		@IWorkspaceContextService private readonly workspaceContext: IWorkspaceContextService,
+	) { }
+
+	async invoke(invocation: IToolInvocation, _countTokens: CountTokensCallback, _progress: ToolProgress, _token: CancellationToken): Promise<IToolResult> {
+		const params = invocation.parameters as { path?: string; old_text?: string; new_text?: string };
+		if (!params.old_text) {
+			throw new Error(localize('apiKeys.tools.noOldText', "Параметр old_text обязателен: скопируйте точный фрагмент из файла (сначала read_file)."));
+		}
+		const uri = resolveWorkspacePath(this.workspaceContext, params.path);
+		const content = await this.fileService.readFile(uri).catch(() => undefined);
+		if (!content) {
+			throw new Error(localize('apiKeys.tools.fileNotFound', "Файл не найден: {0}", params.path ?? ''));
+		}
+		const text = content.value.toString();
+		const matches = text.split(params.old_text).length - 1;
+		if (matches === 0) {
+			throw new Error(localize('apiKeys.tools.oldTextMissing', "Фрагмент old_text не найден в «{0}». Перечитайте файл (read_file) и скопируйте текст дословно.", params.path ?? ''));
+		}
+		if (matches > 1) {
+			throw new Error(localize('apiKeys.tools.oldTextAmbiguous', "Фрагмент old_text встречается {0} раз в «{1}» — добавьте соседние строки, чтобы он стал уникальным.", matches, params.path ?? ''));
+		}
+		const updated = text.replace(params.old_text, () => params.new_text ?? '');
+		await this.fileService.writeFile(uri, VSBuffer.fromString(updated));
+		return { content: [{ kind: 'text', value: localize('apiKeys.tools.editedFile', "Файл обновлён: {0} (было {1} байт, стало {2})", params.path ?? '', content.value.byteLength, VSBuffer.fromString(updated).byteLength) }] };
+	}
+}
+
+/**
+ * Доступ к установленному Agent Harness: модель может сама прогнать doctor,
+ * gates и оркестратор задач, вместо того чтобы просить пользователя лезть в терминал.
+ * Инструмент зарегистрирован ядром, но работает только если расширение
+ * aura-harness установлено и активно: путь берётся из его публичного API.
+ */
+export class AuraHarnessTool implements IToolImpl {
+	static readonly data: IToolData = {
+		id: AURA_HARNESS_TOOL_ID,
+		toolReferenceName: 'harness',
+		displayName: localize('apiKeys.tools.harness', "Agent Harness"),
+		userDescription: localize('apiKeys.tools.harnessUser', "Запускает инструменты Agent Harness (doctor, gates, оркестратор)"),
+		modelDescription: 'Run an Agent Harness tool installed in this editor (doctor.mjs, gates.mjs, orchestrator.mjs, skills.mjs, ...). Use it to check the environment, run quality gates or delegate a queue of tasks to the harness orchestrator instead of asking the user to type commands. Arguments are passed to the tool verbatim; cwd defaults to the workspace root.',
+		source: ToolDataSource.Internal,
+		canBeReferencedInPrompt: true,
+		inputSchema: {
+			type: 'object',
+			properties: {
+				tool: { type: 'string', description: 'Harness tool file name, e.g. "doctor.mjs" or "gates.mjs".' },
+				args: { type: 'array', items: { type: 'string' }, description: 'Command line arguments for the tool.' },
+			},
+			required: ['tool'],
+		},
+	};
+
+	constructor(
+		@ICommandService private readonly commandService: ICommandService,
+		@IWorkspaceContextService private readonly workspaceContext: IWorkspaceContextService,
+	) { }
+
+	async invoke(invocation: IToolInvocation, _countTokens: CountTokensCallback, _progress: ToolProgress, _token: CancellationToken): Promise<IToolResult> {
+		const params = invocation.parameters as { tool?: string; args?: string[] };
+		const tool = (params.tool ?? '').trim();
+		if (!/^[\w.-]+\.mjs$/.test(tool)) {
+			throw new Error(localize('apiKeys.tools.harnessBadTool', "Ожидается имя файла инструмента харнесса, например doctor.mjs (получено «{0}»).", tool));
+		}
+		const cwd = this.workspaceContext.getWorkspace().folders[0]?.uri.fsPath;
+		// Расширение — единственный владелец путей и запуска: своего знания о ~/.agent-harness
+		// у ядра нет, а расширение уже умеет запускать инструменты через ELECTRON_RUN_AS_NODE.
+		const result = await this.commandService.executeCommand('auraHarness.runTool', tool, params.args ?? [], cwd) as
+			{ code: number; stdout: string; stderr: string } | undefined;
+		if (!result) {
+			throw new Error(localize('apiKeys.tools.harnessUnavailable', "Agent Harness недоступен: плагин aura-harness не установлен или отключён."));
+		}
+		const body = [result.stdout.trim(), result.stderr.trim()].filter(Boolean).join('\n');
+		return { content: [{ kind: 'text', value: `exit ${result.code}\n${body || '(пустой вывод)'}` }], toolResultError: result.code !== 0 ? `exit ${result.code}` : undefined };
 	}
 }

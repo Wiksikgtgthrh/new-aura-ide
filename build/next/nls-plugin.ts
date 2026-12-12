@@ -72,16 +72,29 @@ export async function finalizeNLS(
 		return { indexMap: new Map(), messageCount: 0 };
 	}
 
-	// Sort entries by moduleId, then by key for stable indices
-	const sortedEntries = [...collector.entries.values()].sort((a, b) => {
-		const aKey = typeof a.key === 'string' ? a.key : a.key.key;
-		const bKey = typeof b.key === 'string' ? b.key : b.key.key;
-		const moduleCompare = a.moduleId.localeCompare(b.moduleId);
-		if (moduleCompare !== 0) {
-			return moduleCompare;
-		}
-		return aKey.localeCompare(bKey);
-	});
+	// Sort entries by moduleId, then by key for stable indices.
+	// Один ключ модуля может прийти из нескольких файлов (и несколько раз из одного):
+	// коллектор дедуплицирует их по placeholder, но обход `keys`-файла при генерации
+	// перевода идёт по списку ключей, поэтому каждое РАЗЛИЧНОЕ сочетание
+	// moduleId+key должно занимать ровно одну позицию.
+	const seenPlaceholders = new Set<string>();
+	const sortedEntries = [...collector.entries.values()]
+		.filter(entry => {
+			if (seenPlaceholders.has(entry.placeholder)) {
+				return false;
+			}
+			seenPlaceholders.add(entry.placeholder);
+			return true;
+		})
+		.sort((a, b) => {
+			const aKey = typeof a.key === 'string' ? a.key : a.key.key;
+			const bKey = typeof b.key === 'string' ? b.key : b.key.key;
+			const moduleCompare = a.moduleId.localeCompare(b.moduleId);
+			if (moduleCompare !== 0) {
+				return moduleCompare;
+			}
+			return aKey.localeCompare(bKey);
+		});
 
 	// Create index map
 	const indexMap = new Map<string, number>();
@@ -105,7 +118,9 @@ export async function finalizeNLS(
 		moduleToMessages.get(entry.moduleId)!.push(entry.message);
 	}
 
-	// nls.keys.json: [["moduleId", ["key1", "key2"]], ...]
+	// nls.keys.json: [["moduleId", ["key1", "key2"]], ...] — по позиции на каждое
+	// сообщение в allMessages: генератор перевода идёт по этому списку и берёт
+	// default-строку по индексу, поэтому длины обязаны совпадать.
 	const nlsKeysJson: [string, string[]][] = [];
 	for (const [moduleId, keys] of moduleToKeys) {
 		nlsKeysJson.push([moduleId, keys.map(k => typeof k === 'string' ? k : k.key)]);
@@ -142,6 +157,12 @@ export async function finalizeNLS(
 		),
 	]));
 
+	const totalKeys = nlsKeysJson.reduce((sum, [, keys]) => sum + keys.length, 0);
+	if (totalKeys !== allMessages.length) {
+		// Таблица индексов и таблица перевода обязаны совпадать по длине: иначе
+		// ru-перевод сдвигается, а часть строк приходит как «NLS MISSING».
+		console.warn(`[nls] key/message mismatch: ${totalKeys} keys vs ${allMessages.length} messages`);
+	}
 	console.log(`[nls] Extracted ${allMessages.length} messages from ${moduleToKeys.size} modules`);
 
 	return { indexMap, messageCount: allMessages.length };

@@ -56,9 +56,13 @@ for (const [name, definition] of [
 	// Настройки как в плагине Aura API: свой base URL (шлюз/прокси) и модель ключа.
 	['base_url', 'TEXT'],
 	['model', 'TEXT'],
-	['last_status', 'INTEGER'],
-	['last_error', 'TEXT'],
-] as const) {
+		['last_status', 'INTEGER'],
+		['last_error', 'TEXT'],
+		// Ограничения общего ключа: JSON-список разрешённых моделей ('[]' — любая) и
+		// дневной лимит запросов на одного участника (NULL — без лимита).
+		['models', "TEXT NOT NULL DEFAULT '[]'"],
+		['daily_limit', 'INTEGER'],
+	] as const) {
 	if (!apiKeyColumns.has(name)) { database.exec(`ALTER TABLE api_keys ADD COLUMN ${name} ${definition}`); }
 }
 database.exec('CREATE INDEX IF NOT EXISTS api_keys_team_provider_priority ON api_keys(team_id, provider, priority, created_at)');
@@ -68,6 +72,17 @@ if (!projectColumns.has('owner_id')) { database.exec('ALTER TABLE projects ADD C
 // Мягкое удаление задач: колонка deleted_at + фильтр в выборках канбана/summary.
 const taskColumns = new Set((database.prepare('PRAGMA table_info(tasks)').all() as { name: string }[]).map(column => column.name));
 if (!taskColumns.has('deleted_at')) { database.exec('ALTER TABLE tasks ADD COLUMN deleted_at TEXT'); }
+if (!taskColumns.has('priority')) { database.exec("ALTER TABLE tasks ADD COLUMN priority TEXT NOT NULL DEFAULT 'normal'"); }
+if (!taskColumns.has('labels')) { database.exec("ALTER TABLE tasks ADD COLUMN labels TEXT NOT NULL DEFAULT '[]'"); }
+// Профиль участника: о себе, цвет аватара и статус (виден команде на доске).
+const userColumns = new Set((database.prepare('PRAGMA table_info(users)').all() as { name: string }[]).map(column => column.name));
+for (const [name, definition] of [
+	['bio', "TEXT NOT NULL DEFAULT ''"],
+	['avatar_color', 'TEXT'],
+	['status', "TEXT NOT NULL DEFAULT ''"],
+] as const) {
+	if (!userColumns.has(name)) { database.exec(`ALTER TABLE users ADD COLUMN ${name} ${definition}`); }
+}
 // Колонка last_seen_at в memberships: когда участник был в сети последний раз (для presence).
 const membershipColumns = new Set((database.prepare('PRAGMA table_info(memberships)').all() as { name: string }[]).map(column => column.name));
 if (!membershipColumns.has('last_seen_at')) { database.exec('ALTER TABLE memberships ADD COLUMN last_seen_at TEXT'); }
@@ -95,6 +110,13 @@ database.exec(`CREATE TABLE IF NOT EXISTS invite_reveals (invite_id TEXT PRIMARY
 
 // Расход прокси по ключам: для экрана статистики (GET /usage).
 database.exec(`CREATE TABLE IF NOT EXISTS proxy_usage_keys (team_id TEXT NOT NULL, key_id TEXT NOT NULL, day TEXT NOT NULL, requests INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(team_id, key_id, day));`);
+// Расход по паре «ключ × участник»: на нём держится дневной лимит ключа (api_keys.daily_limit).
+database.exec(`CREATE TABLE IF NOT EXISTS proxy_usage_user_keys (team_id TEXT NOT NULL, key_id TEXT NOT NULL, user_id TEXT NOT NULL, day TEXT NOT NULL, requests INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(team_id, key_id, user_id, day));`);
+// Личная дневная квота участника в команде; нет строки — действует config.proxyRequestsPerDay.
+database.exec(`CREATE TABLE IF NOT EXISTS member_quotas (team_id TEXT NOT NULL, user_id TEXT NOT NULL, daily_requests INTEGER NOT NULL, PRIMARY KEY(team_id, user_id));`);
+// Передача файлов внутри команды: любой тип, адресно (recipient_id) или всем.
+database.exec(`CREATE TABLE IF NOT EXISTS team_files (id TEXT PRIMARY KEY, team_id TEXT NOT NULL, name TEXT NOT NULL, path TEXT NOT NULL, bytes INTEGER NOT NULL, mime TEXT NOT NULL DEFAULT 'application/octet-stream', note TEXT NOT NULL DEFAULT '', recipient_id TEXT, created_by TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS team_files_team_created ON team_files(team_id, created_at);`);
 
 // Права на отдельные возможности (например, внешнее ядро AGGG 5.2): выдаются
 // конкретному аккаунту, а не всей команде, и не появляются от регистрации.

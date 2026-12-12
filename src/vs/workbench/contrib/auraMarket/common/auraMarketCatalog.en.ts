@@ -31,7 +31,7 @@ export const AURA_MARKET_ITEMS_EN: Readonly<Record<string, IAuraMarketTranslatio
 			],
 		},
 		docs: [
-			'Aura Kotlin & Android — full Kotlin/Android development in Aura IDE.',
+			'Kotlin & Android — full Kotlin/Android development in the IDE.',
 			'',
 			'#### Quick start',
 			'',
@@ -50,7 +50,7 @@ export const AURA_MARKET_ITEMS_EN: Readonly<Record<string, IAuraMarketTranslatio
 			'1.1.0': [
 				'Adaptive slow-key threshold: first-token medians compared against the fastest key instead of fixed milliseconds',
 				'Live first-token measurement, switching to a faster key and silence timeouts: a long task is no longer blocked by a silent endpoint',
-				'Plugin and tab renamed: "Aura API" → "API Keys" (the tab is "API")',
+				'The key manager is called "API Keys", and its tab is called "API"',
 			],
 			'1.0.0': [
 				'Key manager: Secret Storage, groups, priorities',
@@ -256,7 +256,7 @@ export const AURA_MARKET_ITEMS_EN: Readonly<Record<string, IAuraMarketTranslatio
 				'New tools: spells.mjs, water.mjs, imagegen.mjs, selftest.mjs',
 			],
 			'2.3.0': [
-				'Harness is now built into Aura IDE: auto-installs to ~/.agent-harness on first launch',
+				'Harness is now built into the IDE: auto-installs to ~/.agent-harness on first launch',
 				'LangGraph Orchestrator integration: harness.* tools and a kanban view of the task queue',
 				'orchestrator.mjs: the reopen command returns a task from failed/cancelled back to the queue',
 			],

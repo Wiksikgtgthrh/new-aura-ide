@@ -5,6 +5,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import './media/auraApiEditor.css';
+import { ICommandService } from '../../../../platform/commands/common/commands.js';
 import { $, append, addDisposableListener, EventType, svgElem } from '../../../../base/browser/dom.js';
 import { DisposableStore } from '../../../../base/common/lifecycle.js';
 import { EditorPane } from '../../../browser/parts/editor/editorPane.js';
@@ -12,7 +13,7 @@ import { Dimension } from '../../../../base/browser/dom.js';
 import { ITelemetryService } from '../../../../platform/telemetry/common/telemetry.js';
 import { IThemeService } from '../../../../platform/theme/common/themeService.js';
 import { IStorageService } from '../../../../platform/storage/common/storage.js';
-import { INotificationService } from '../../../../platform/notification/common/notification.js';
+import { INotificationService, Severity } from '../../../../platform/notification/common/notification.js';
 import { IEditorGroup } from '../../../services/editor/common/editorGroupsService.js';
 import { AuraApiEditorInput } from './auraApiEditorInput.js';
 import { IAuraApiKeysService, IAuraApiKey, IAuraApiKeyStatus, AuraApiKeyPriority } from '../common/auraApiKeys.js';
@@ -83,6 +84,7 @@ export class AuraApiEditorPane extends EditorPane {
 		@IStorageService storageService: IStorageService,
 		@IAuraApiKeysService private readonly keysService: IAuraApiKeysService,
 		@INotificationService private readonly notificationService: INotificationService,
+		@ICommandService private readonly commandService: ICommandService,
 	) {
 		super(AuraApiEditorPane.ID, group, telemetryService, themeService, storageService);
 		// Проверка ключей обновляет статус каждого ключа отдельным событием: при N ключах
@@ -166,7 +168,7 @@ export class AuraApiEditorPane extends EditorPane {
 	private mkBtn(parent: HTMLElement, label: string, variant: 'primary' | 'secondary', run: () => void, icon?: string, store?: DisposableStore): HTMLButtonElement {
 		const b = append(parent, $('button.aura-api-btn')) as HTMLButtonElement;
 		b.type = 'button';
-		if (icon) { append(b, $(`span.codicon.codicon-${icon}`)); }
+		if (icon) { append(b, $(`span.codicon.codicon-${icon}`)).setAttribute('aria-hidden', 'true'); }
 		append(b, $('span')).textContent = label;
 		if (variant === 'primary') { b.classList.add('primary'); }
 		(store ?? this._store).add(addDisposableListener(b, EventType.CLICK, run));
@@ -180,7 +182,7 @@ export class AuraApiEditorPane extends EditorPane {
 		b.title = title;
 		b.setAttribute('aria-label', title);
 		if (extraClass) { b.classList.add(extraClass); }
-		append(b, $(`span.codicon.codicon-${icon}`));
+		append(b, $(`span.codicon.codicon-${icon}`)).setAttribute('aria-hidden', 'true');
 		this.renderDisposables.add(addDisposableListener(b, EventType.CLICK, e => {
 			e.stopPropagation();
 			run();
@@ -326,6 +328,8 @@ export class AuraApiEditorPane extends EditorPane {
 			const host = append(text, $('span.aura-api-host'));
 			host.textContent = this.host(key.baseUrl);
 			host.title = key.baseUrl;
+			const compactStatus = append(text, $('.aura-api-compact-status'));
+			this.renderBadge(compactStatus, s, key);
 
 			// Модель
 			const modelCell = append(row, $('td.col-model.mono'));
@@ -414,7 +418,9 @@ export class AuraApiEditorPane extends EditorPane {
 		const conn = this.detailSection(sections, 'Подключение');
 		this.addDetailField(conn, 'Base URL', key.baseUrl, true);
 		this.addDetailField(conn, 'Провайдер', key.provider ?? '—');
+		this.addDetailField(conn, 'Модель', key.model, true);
 		this.addDetailField(conn, 'Ожидаемая модель', key.expectedModel ?? '—', true);
+		this.addDetailField(conn, 'Группа', key.group ?? 'По умолчанию');
 		this.addDetailField(conn, 'Приоритет', this.priorityLabel(key.priority));
 
 		const perf = this.detailSection(sections, 'Скорость');
@@ -632,7 +638,15 @@ export class AuraApiEditorPane extends EditorPane {
 			await this.keysService.selectForChat(key.id);
 			this.notificationService.info(`«${key.name}» активен для чата (${key.model}).`);
 		} else {
-			this.notificationService.warn(`«${key.name}» недоступен: ${after.error ?? 'не проверен'}.`);
+			const message = `«${key.name}» недоступен: ${after.error ?? 'не проверен'}.`;
+			if (after.health === 'unauthorized' || after.health === 'notfound') {
+				this.notificationService.prompt(Severity.Warning, message, [{
+					label: 'Как исправить',
+					run: () => { void this.commandService.executeCommand('auraMarket.openGuide', 'api-keys', 'troubleshooting').catch(() => this.notificationService.warn('Не удалось открыть руководство Маркета.')); },
+				}]);
+			} else {
+				this.notificationService.warn(message);
+			}
 		}
 	}
 

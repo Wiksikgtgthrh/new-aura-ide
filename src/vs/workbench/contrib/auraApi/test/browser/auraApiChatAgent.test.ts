@@ -16,7 +16,7 @@ import type { IChatAgentRequest } from '../../../chat/common/participants/chatAg
 import type { IChatProgress } from '../../../chat/common/chatService/chatService.js';
 import type { IChatMessage, IChatResponsePart, ILanguageModelChatRequestOptions, ILanguageModelChatResponse, ILanguageModelsService } from '../../../chat/common/languageModels.js';
 import type { ILanguageModelToolsService, IToolData, IToolInvocation, IToolResult } from '../../../chat/common/tools/languageModelToolsService.js';
-import { AURA_READ_FILE_TOOL_ID } from '../../browser/auraApiTools.js';
+import { AURA_EDIT_FILE_TOOL_ID, AURA_HARNESS_TOOL_ID, AURA_OPEN_PROJECT_TOOL_ID, AURA_READ_FILE_TOOL_ID, AURA_SEARCH_TEXT_TOOL_ID } from '../../browser/auraApiTools.js';
 
 const TEAM_TOOL_ID = 'auraOrchestrator_runTeam';
 const TEAM_TOOL_REFERENCE = 'agent_team';
@@ -113,6 +113,22 @@ function messageText(message: IChatMessage): string {
 	}).join('\n');
 }
 
+/**
+ * Сервисы правил: в тестах файлов на диске нет, поэтому чтение пустое, а каталога
+ * харнесса нет — правила проектные/домашние просто не подставляются.
+ */
+const rulesServices = [
+	{ readFile: async () => { throw new Error('no such file'); } },
+	{ getWorkspace: () => ({ folders: [] }) },
+	{ userHome: undefined },
+	{ executeCommand: async () => undefined },
+] as const;
+
+function makeAgent(models: ILanguageModelsService, tools: ILanguageModelToolsService): AuraChatAgent {
+	const [files, workspace, environment, commands] = rulesServices;
+	return new AuraChatAgent(models, tools, files as never, workspace as never, environment as never, commands as never);
+}
+
 suite('AuraChatAgent — запуск команды агентов из чата', () => {
 
 	ensureNoDisposablesAreLeakedInTestSuite();
@@ -120,7 +136,7 @@ suite('AuraChatAgent — запуск команды агентов из чат�
 	test('/team без задачи: подсказка и ни одного обращения к модели', async () => {
 		const models = makeModelsService([], []);
 		const tools = makeToolsService([makeTeamTool()]);
-		const agent = new AuraChatAgent(models.service, tools.service);
+		const agent = makeAgent(models.service, tools.service);
 		const progress = collectProgress();
 
 		const result = await agent.invoke(makeRequest('   ', AGENT_TEAM_SLASH_COMMAND), parts => progress.parts.push(parts), [], CancellationToken.None);
@@ -133,7 +149,7 @@ suite('AuraChatAgent — запуск команды агентов из чат�
 	test('/team работает, даже когда моделей нет: команда идёт по ключам банка Team', async () => {
 		const models = makeModelsService([], []);
 		const tools = makeToolsService([makeTeamTool()]);
-		const agent = new AuraChatAgent(models.service, tools.service);
+		const agent = makeAgent(models.service, tools.service);
 		const progress = collectProgress();
 
 		await agent.invoke(makeRequest('добавь настройки темы', AGENT_TEAM_SLASH_COMMAND), parts => progress.parts.push(parts), [], CancellationToken.None);
@@ -148,7 +164,7 @@ suite('AuraChatAgent — запуск команды агентов из чат�
 	test('/team без установленного оркестратора: понятная ошибка вместо тишины', async () => {
 		const models = makeModelsService([], []);
 		const tools = makeToolsService([makeTool({ id: 'auraTeam.runTask' })]);
-		const agent = new AuraChatAgent(models.service, tools.service);
+		const agent = makeAgent(models.service, tools.service);
 		const progress = collectProgress();
 
 		const result = await agent.invoke(makeRequest('задача', AGENT_TEAM_SLASH_COMMAND), parts => progress.parts.push(parts), [], CancellationToken.None);
@@ -161,7 +177,7 @@ suite('AuraChatAgent — запуск команды агентов из чат�
 	test('/team: сбой инструмента превращается в сообщение, а не в необработанное исключение', async () => {
 		const models = makeModelsService([], []);
 		const tools = makeToolsService([makeTeamTool()], { failWith: new Error('нет живых ключей') });
-		const agent = new AuraChatAgent(models.service, tools.service);
+		const agent = makeAgent(models.service, tools.service);
 		const progress = collectProgress();
 
 		const result = await agent.invoke(makeRequest('задача', AGENT_TEAM_SLASH_COMMAND), parts => progress.parts.push(parts), [], CancellationToken.None);
@@ -177,7 +193,7 @@ suite('AuraChatAgent — запуск команды агентов из чат�
 			makeTeamTool(),
 		];
 		const models = makeModelsService([[{ type: 'text', value: 'привет' }]]);
-		const agent = new AuraChatAgent(models.service, makeToolsService(tools).service);
+		const agent = makeAgent(models.service, makeToolsService(tools).service);
 		const progress = collectProgress();
 
 		await agent.invoke(makeRequest('привет'), parts => progress.parts.push(parts), [], CancellationToken.None);
@@ -192,7 +208,7 @@ suite('AuraChatAgent — запуск команды агентов из чат�
 	test('системная подсказка перечисляет инструменты и объясняет про команду', async () => {
 		const tools = [makeTool({ id: 'codebase' }), makeTeamTool()];
 		const models = makeModelsService([[{ type: 'text', value: 'ок' }]]);
-		const agent = new AuraChatAgent(models.service, makeToolsService(tools).service);
+		const agent = makeAgent(models.service, makeToolsService(tools).service);
 
 		await agent.invoke(makeRequest('привет'), () => undefined, [], CancellationToken.None);
 
@@ -209,7 +225,7 @@ suite('AuraChatAgent — запуск команды агентов из чат�
 			[{ type: 'text', value: 'готово' }],
 		]);
 		const toolsService = makeToolsService(tools, { result: { content: [{ kind: 'text', value: 'нашли 3 файла' }] } });
-		const agent = new AuraChatAgent(models.service, toolsService.service);
+		const agent = makeAgent(models.service, toolsService.service);
 		const progress = collectProgress();
 
 		await agent.invoke(makeRequest('найди'), parts => progress.parts.push(parts), [], CancellationToken.None);
@@ -229,7 +245,7 @@ suite('AuraChatAgent — запуск команды агентов из чат�
 			[{ type: 'text', value: 'команда закончила' }],
 		]);
 		const toolsService = makeToolsService(tools, { result: { content: [{ kind: 'text', value: 'Итог: 4 из 4 агентов завершили работу.' }] } });
-		const agent = new AuraChatAgent(models.service, toolsService.service);
+		const agent = makeAgent(models.service, toolsService.service);
 
 		await agent.invoke(makeRequest('покрой тестами модуль'), () => undefined, [], CancellationToken.None);
 
@@ -245,12 +261,32 @@ suite('AuraChatAgent — запуск команды агентов из чат�
 			makeTool({ id: 'без-схемы', inputSchema: undefined }),
 		];
 		const models = makeModelsService([[{ type: 'text', value: 'ок' }]]);
-		const agent = new AuraChatAgent(models.service, makeToolsService(tools).service);
+		const agent = makeAgent(models.service, makeToolsService(tools).service);
 
 		await agent.invoke(makeRequest('привет'), () => undefined, [], CancellationToken.None);
 
 		const names = (models.requests[0].options.tools as Array<{ name: string }>).map(t => t.name);
 		assert.deepEqual(names, [AURA_READ_FILE_TOOL_ID, 'mermaid_render'], 'служебный internal-инструмент и инструмент без схемы модели не отдаются');
+	});
+
+	test('файловый набор: поиск, точечная правка, open_project и харнесс доступны модели', async () => {
+		// Без этих инструментов агент правил только целым файлом, не умел искать по коду,
+		// не мог открыть папку проекта и не дотягивался до установленного из маркета харнесса.
+		const tools = [
+			AURA_OPEN_PROJECT_TOOL_ID, AURA_SEARCH_TEXT_TOOL_ID, AURA_EDIT_FILE_TOOL_ID, AURA_HARNESS_TOOL_ID,
+		].map(id => makeTool({ id, source: { type: 'internal', label: 'core' } }));
+		const models = makeModelsService([[{ type: 'text', value: 'ок' }]]);
+		const agent = makeAgent(models.service, makeToolsService(tools).service);
+
+		await agent.invoke(makeRequest('привет'), () => undefined, [], CancellationToken.None);
+
+		const names = (models.requests[0].options.tools as Array<{ name: string }>).map(t => t.name);
+		assert.deepEqual(names, [AURA_OPEN_PROJECT_TOOL_ID, AURA_SEARCH_TEXT_TOOL_ID, AURA_EDIT_FILE_TOOL_ID, AURA_HARNESS_TOOL_ID]);
+
+		const system = models.requests[0].messages[0].content.map(p => String((p as { value?: unknown }).value ?? '')).join('');
+		assert.match(system, /search_text/);
+		assert.match(system, /edit_file/);
+		assert.match(system, /doctor\.mjs/, 'модель должна знать, как звать харнесс');
 	});
 
 	test('слеш-команда /team зарегистрирована у агента чата', () => {
@@ -269,7 +305,7 @@ suite('AuraChatAgent — запуск команды агентов из чат�
 			[{ type: 'text', value: 'ладно' }],
 		]);
 		const toolsService = makeToolsService(tools);
-		const agent = new AuraChatAgent(models.service, toolsService.service);
+		const agent = makeAgent(models.service, toolsService.service);
 		const progress = collectProgress();
 
 		await agent.invoke(makeRequest('сделай'), parts => progress.parts.push(parts), [], CancellationToken.None);

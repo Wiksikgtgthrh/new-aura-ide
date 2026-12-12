@@ -110,11 +110,11 @@
 					],
 					"default": "auto",
 					"enumDescriptions": [
-						"Общий переключатель Aura (aura.language), иначе язык IDE — по умолчанию",
+						"Настройка языка интерфейса (aura.language), иначе язык IDE — по умолчанию",
 						"Русский только для этой панели",
 						"Английский только для этой панели"
 					],
-					"description": "Язык панели: auto (по умолчанию — общий переключатель Aura, иначе язык IDE), ru или en."
+					"description": "Язык панели: auto (по умолчанию — настройка языка интерфейса, иначе язык IDE), ru или en."
 				},
 				"langgraphOrchestrator.escalationThreshold": {
 					"type": "number",
@@ -192,7 +192,7 @@
 				"langgraphOrchestrator.teamAutoGrab": {
 					"type": "boolean",
 					"default": false,
-					"description": "Автоматически брать задачи доски Aura Team из колонки «В очереди» с меткой [agent] в заголовке и отдавать их команде агентов."
+					"description": "Автоматически брать задачи с доски команды из колонки «В очереди» с меткой [agent] в заголовке и отдавать их команде агентов."
 				},
 				"langgraphOrchestrator.teamAutoGrabLimit": {
 					"type": "number",

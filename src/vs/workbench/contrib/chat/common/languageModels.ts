@@ -1428,7 +1428,17 @@ export class LanguageModelsService implements ILanguageModelsService {
 	}
 
 	async sendChatRequest(modelId: string, from: ExtensionIdentifier | undefined, messages: IChatMessage[], options: ILanguageModelChatRequestOptions, token: CancellationToken): Promise<ILanguageModelChatResponse> {
-		const metadata = this._modelCache.get(modelId);
+		let metadata = this._modelCache.get(modelId);
+		// Модель могла исчезнуть из кеша, пока сессия чата была открыта (ключ удалён
+		// или провайдер перечитал список). Перечитываем модели вендора один раз, чтобы
+		// запрос ушёл на живой ключ, а не падал с «provider … is not registered».
+		if (!metadata || !this._providers.has(metadata.vendor)) {
+			const vendorId = metadata?.vendor ?? modelId.split('/')[0];
+			if (vendorId) {
+				await this._resolveAllLanguageModels(vendorId, true);
+				metadata = this._modelCache.get(modelId);
+			}
+		}
 		const provider = this._providers.get(metadata?.vendor || '');
 		if (!provider) {
 			throw new Error(`Chat provider for model ${modelId} is not registered.`);

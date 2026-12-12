@@ -322,6 +322,17 @@ function restoreElectronRootForVersionedLayoutTask(destinationFolderName: string
 			await fs.promises.mkdir(path.dirname(targetDefaultApp), { recursive: true });
 			await fs.promises.copyFile(electronDefaultApp, targetDefaultApp);
 		}
+
+		// Electron ищет приложение в `resources\app`. Патч Microsoft читает папку версии из
+		// ресурсной строки exe, но официальный Electron (и этот форк) — нет: без
+		// `resources\app` он поднимает default_app.asar и окна редактора не будет.
+		// Junction стоит ~0 байт, поэтому не дублируем 600 МБ кода.
+		const appLink = path.join(cwd, 'resources', 'app');
+		const appTarget = path.join(versioned, 'resources', 'app');
+		if (!fs.existsSync(appLink)) {
+			await fs.promises.mkdir(path.dirname(appLink), { recursive: true });
+			await fs.promises.symlink(appTarget, appLink, 'junction');
+		}
 	};
 }
 

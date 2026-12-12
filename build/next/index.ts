@@ -17,7 +17,7 @@ import { getGitCommitDate } from '../lib/date.ts';
 import product from '../../product.json' with { type: 'json' };
 import packageJson from '../../package.json' with { type: 'json' };
 import { useEsbuildTranspile } from '../buildConfig.ts';
-import { isWebExtension, type IScannedBuiltinExtension } from '../lib/extensions.ts';
+import { type IScannedBuiltinExtension } from '../lib/extensions.ts';
 import { runBuildFast } from './build-fast.ts';
 import { bundleDevTunnelsWeb } from './devTunnelsWeb.ts';
 import { copyFile, mapWithConcurrency, MAX_CONCURRENT_FILE_OPERATIONS, postProcessFileNLS, transpileFile } from './transpile.ts';
@@ -435,9 +435,12 @@ function scanBuiltinExtensions(extensionsRoot: string): Array<IScannedBuiltinExt
 		}
 		try {
 			const packageJSON = JSON.parse(fs.readFileSync(packageJSONPath, 'utf8'));
-			if (!isWebExtension(packageJSON)) {
-				continue;
-			}
+			// Раньше здесь стоял фильтр `isWebExtension`, и любое расширение с полем
+			// `main` (все расширения форка Aura: aura-team, aura-kotlin, aura-harness…)
+			// выпадало из списка встроенных. В приложении такие расширения на диске есть,
+			// но помечены не как встроенные — из-за этого aura-harness не получал
+			// перевод и не находил bundle, а язык-пакеты для них не применялись.
+			// В список встроенных попадает всё, что лежит в каталоге расширений сборки.
 			const children = fs.readdirSync(path.join(extensionsPath, extensionFolder));
 			const packageNLSPath = children.filter(child => child === 'package.nls.json')[0];
 			const packageNLS = packageNLSPath ? JSON.parse(fs.readFileSync(path.join(extensionsPath, extensionFolder, packageNLSPath), 'utf8')) : undefined;

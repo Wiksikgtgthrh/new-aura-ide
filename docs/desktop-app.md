@@ -56,6 +56,60 @@ Commit — это версия: если собрать поверх незак�
 Резервный механизм для разработки — `./scripts/update-aura.sh`: `git pull`,
 пересборка и переустановка локально.
 
+## Фоновое обновление: обязательные условия
+
+Чтобы обновление ставилось само, без нажатия «Обновить», нужны все три условия:
+
+1. `"win32VersionedUpdate": true` в `product.json`. Без него клиент не запускает
+   фоновую установку, не чистит старые версии и не перезапускается после апдейта.
+2. Приложение установлено **user-install** (`IDESetup.exe` с `PrivilegesRequired=lowest`).
+   Проверка `isInnoSetupInstall()` ищет `unins000.exe` рядом с `IDE.exe`; просто
+   скопированная папка (`xcopy`, zip) фоновые обновления не получает.
+3. Версия в сборке отличается от `version` в `latest.json`.
+
+С `win32VersionedUpdate` раскладка становится такой:
+
+```
+%LOCALAPPDATA%\Programs\IDE\
+  IDE.exe
+  <commit-10>\resources\app\...   — код и расширения текущей версии
+  resources\default_app.asar      — нужен Electron (в таких сборках пропадает)
+  tools\inno_updater.exe
+  bin\ide.cmd
+  unins000.exe                    — появляется только после установки IDESetup.exe
+```
+
+Проверка корректности сборки перед публикацией: `node scripts/check-ide-release.mjs`.
+Он сверяет флаг, совпадение коммита с HEAD, наличие папки версии, target установщика
+и выводит sha256/размер для `latest.json`.
+
+### Раскладка и ICU (исправлено)
+
+При `win32VersionedUpdate: true` упаковщик кладёт почти всё в `<commit-10>\`, а Electron
+(официальный, не патченный Microsoft) ищет `icudtl.dat`, `*.pak`, `*.dll`, `locales`
+и `resources\app` в корне установки. Без них приложение падает ещё до JS:
+
+```
+[ERROR:base\i18n\icu_util.cc:232] Invalid file descriptor to ICU data received.
+```
+
+Симптом: `IDE.exe` завершается с кодом `-2147483645` (0x80000003, STATUS_BREAKPOINT).
+
+Три места, которые это чинят (все уже в дереве):
+
+1. `build/gulpfile.vscode.ts` → `restoreElectronRootForVersionedLayoutTask`: после
+   упаковки копирует корневые файлы Electron обратно и ставит junction
+   `resources\app` → `<commit-10>\resources\app` (junction ≈ 0 байт, не копия 600 МБ).
+2. `build/win32/code.iss` → `RestoreVersionedElectronRoot`: то же делает установщик,
+   потому что `inno_updater --gc` вычищает из корня всё, кроме exe, папки версии и bin.
+3. `src/vs/platform/update/electron-main/updateService.win32.ts` → `restoreElectronRoot`:
+   приложение при каждом старте запускает тот же `inno_updater --gc` в `collectGarbage`,
+   поэтому сразу после gc возвращает корневые файлы.
+
+Проверка на живой установке: `IDE.exe --version` печатает версию, а не ошибку ICU,
+и в корне установки присутствуют `icudtl.dat`, `resources.pak`, `chrome_*.pak`,
+`*.dll`, `locales\`, `resources\default_app.asar` и `resources\app` (junction).
+
 ## Что это значит
 
 - Икон на рабочем столе — да, после `install-desktop.sh` / `install-desktop.bat`.

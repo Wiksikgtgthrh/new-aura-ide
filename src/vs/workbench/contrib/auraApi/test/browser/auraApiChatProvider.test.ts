@@ -8,11 +8,14 @@
 import assert from 'assert';
 import { CancellationToken, CancellationTokenSource } from '../../../../../base/common/cancellation.js';
 import { Event } from '../../../../../base/common/event.js';
+import { Emitter } from '../../../../../base/common/event.js';
+import { DisposableStore } from '../../../../../base/common/lifecycle.js';
+import { VSBuffer } from '../../../../../base/common/buffer.js';
 import { NullLogService } from '../../../../../platform/log/common/log.js';
 import { IConfigurationService } from '../../../../../platform/configuration/common/configuration.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
 import { AuraApiChatProvider, API_KEYS_VENDOR } from '../../browser/auraApiChatProvider.js';
-import type { IAuraApiKey, IAuraApiKeyStatus, IAuraApiKeysService } from '../../common/auraApiKeys.js';
+import type { IAuraApiKey, IAuraApiKeyStatus, IAuraApiKeysService, AuraChatStream } from '../../common/auraApiKeys.js';
 import type { IChatMessage, ILanguageModelChatRequestOptions } from '../../../chat/common/languageModels.js';
 
 function makeKey(id: string, overrides?: Partial<IAuraApiKey>): IAuraApiKey {
@@ -27,6 +30,11 @@ function makeKey(id: string, overrides?: Partial<IAuraApiKey>): IAuraApiKey {
 		...overrides,
 	};
 }
+
+/** Транспорт по умолчанию: тест, который не подменил его, получает сетевую ошибку. */
+let transport: (url: string) => Promise<AuraChatStream> = async () => {
+	throw new TypeError('fetch failed');
+};
 
 /** Минимальный мок IAuraApiKeysService: ключи + статусы + запись reportChatRequestResult. */
 function makeKeysService(keys: IAuraApiKey[], statuses: Record<string, Partial<IAuraApiKeyStatus>>): IAuraApiKeysService & { reports: Array<[string, number]>; networkReports: Array<[string, string]>; latencyReports: Array<[string, number]> } {
@@ -53,6 +61,9 @@ function makeKeysService(keys: IAuraApiKey[], statuses: Record<string, Partial<I
 		reportChatRequestResult: (keyId: string, status: number) => { reports.push([keyId, status]); },
 		reportChatNetworkFailure: (keyId: string, reason: string) => { networkReports.push([keyId, reason]); },
 		reportChatLatency: (keyId: string, firstTokenMs: number) => { latencyReports.push([keyId, firstTokenMs]); },
+		// Транспорт подменяется здесь же: провайдер больше не зовёт fetch из renderer
+		// (CORS), а идёт через службу запросов воркбенча.
+		openChatStream: (url: string) => transport(url),
 	};
 	return service as IAuraApiKeysService & { reports: Array<[string, number]>; networkReports: Array<[string, string]>; latencyReports: Array<[string, number]> };
 }
@@ -64,22 +75,73 @@ function configWith(values: Record<string, number>): IConfigurationService {
 	return { getValue: (key: string) => values[key] } as unknown as IConfigurationService;
 }
 
-function sseResponse(text: string): Response {
-	const payload = `data: ${JSON.stringify({ choices: [{ delta: { content: text } }] })}\n\ndata: [DONE]\n\n`;
-	const stream = new ReadableStream<Uint8Array>({
-		start(controller) {
-			controller.enqueue(new TextEncoder().encode(payload));
-			controller.close();
-		}
-	});
-	return new Response(stream, { status: 200 });
+const encoder = new TextEncoder();
+
+/**
+ * Источник чанков с тем же контрактом, что у потока IRequestService: on('data'/'error'/'end')
+ * и destroy(). Сценарий запускается после подписки на 'data', чтобы первые чанки не потерялись.
+ * Эмиттеры живут столько же, сколько подписка: после destroy() больше ничего не доставляется.
+ */
+interface IStubChunkSource {
+	on(event: 'data', listener: (chunk: VSBuffer) => void): void;
+	on(event: 'error', listener: (error: unknown) => void): void;
+	on(event: 'end', listener: () => void): void;
+	destroy(): void;
 }
 
-function errorResponse(status: number): Response {
-	return new Response(`error ${status}`, { status });
+type ChunkScenario = (emit: (bytes: Uint8Array) => void, fail: (error: unknown) => void, end: () => void) => void | Promise<void>;
+
+function chunkSource(produce: ChunkScenario): IStubChunkSource {
+	const data = new Emitter<VSBuffer>();
+	const errors = new Emitter<unknown>();
+	const ended = new Emitter<void>();
+	const subscriptions = new DisposableStore();
+	let started = false;
+	let finished = false;
+	const finish = (): void => {
+		if (finished) { return; }
+		finished = true;
+		subscriptions.dispose();
+	};
+	const start = (): void => {
+		if (started) { return; }
+		started = true;
+		setTimeout(() => {
+			void produce(
+				bytes => { if (!finished) { data.fire(VSBuffer.wrap(bytes)); } },
+				error => { if (!finished) { errors.fire(error); finish(); } },
+				() => { if (!finished) { ended.fire(); finish(); } },
+			);
+		}, 0);
+	};
+	return {
+		on: (event: 'data' | 'error' | 'end', listener: ((chunk: VSBuffer) => void) | ((error: unknown) => void) | (() => void)): void => {
+			if (event === 'data') { subscriptions.add(data.event(listener as (chunk: VSBuffer) => void)); start(); }
+			else if (event === 'error') { subscriptions.add(errors.event(listener as (error: unknown) => void)); }
+			else { subscriptions.add(ended.event(listener as () => void)); }
+		},
+		destroy: () => { if (!finished) { ended.fire(); finish(); } },
+	} as IStubChunkSource;
 }
 
-/** Сбой связи так, как его отдают undici (Node) и Chromium: код лежит в cause. */
+function sseLine(object: unknown): string {
+	const json = JSON.stringify(object);
+	return `data: ${json}\n\n`;
+}
+
+function ssePayload(text: string): string {
+	return sseLine({ choices: [{ delta: { content: text } }] }) + 'data: [DONE]\n\n';
+}
+
+function sseResponse(text: string): AuraChatStream {
+	return streamOf(200, (emit, _fail, end) => { emit(encoder.encode(ssePayload(text))); end(); });
+}
+
+function errorResponse(status: number): AuraChatStream {
+	return streamOf(status, (emit, _fail, end) => { emit(encoder.encode(`error ${status}`)); end(); });
+}
+
+/** Сбой связи так, как его отдают служба запросов и undici: код лежит в cause. */
 function networkErrorResponse(): never {
 	throw Object.assign(new TypeError('fetch failed'), {
 		cause: Object.assign(new Error('Connect Timeout Error'), { code: 'UND_ERR_CONNECT_TIMEOUT' }),
@@ -87,44 +149,56 @@ function networkErrorResponse(): never {
 }
 
 /** Ответ, который отдаёт первый токен только через delayMs (живой, но медленный старт). */
-function delayedSseResponse(text: string, delayMs: number): Response {
-	const stream = new ReadableStream<Uint8Array>({
-		async start(controller) {
-			await new Promise(r => setTimeout(r, delayMs));
-			controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ choices: [{ delta: { content: text } }] })}\n\ndata: [DONE]\n\n`));
-			controller.close();
-		}
+function delayedSseResponse(text: string, delayMs: number): AuraChatStream {
+	return streamOf(200, async (emit, _fail, end) => {
+		await new Promise(r => setTimeout(r, delayMs));
+		emit(encoder.encode(ssePayload(text)));
+		end();
 	});
-	return new Response(stream, { status: 200 });
 }
 
 /** Ответ, который не отдаёт ничего (эндпоинт принял запрос и молчит). */
-function silentResponse(): Response {
-	return new Response(new ReadableStream<Uint8Array>({ start() { /* молчим до таймаута */ } }), { status: 200 });
+function silentResponse(): AuraChatStream {
+	return streamOf(200, () => { /* молчим до таймаута */ });
 }
 
 /** Ответ, который стримит текст, а затем умолкает, не закрывая соединение. */
-function stallingStreamResponse(text: string): Response {
-	const stream = new ReadableStream<Uint8Array>({
-		start(controller) {
-			controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ choices: [{ delta: { content: text } }] })}\n\n`));
-		}
-	});
-	return new Response(stream, { status: 200 });
+function stallingStreamResponse(text: string): AuraChatStream {
+	return streamOf(200, emit => { emit(encoder.encode(sseLine({ choices: [{ delta: { content: text } }] }))); });
 }
 
 /** Ответ, который начинает стримить текст, а затем обрывает соединение. */
-function droppingStreamResponse(text: string): Response {
-	const encoder = new TextEncoder();
-	const stream = new ReadableStream<Uint8Array>({
-		start(controller) {
-			controller.enqueue(encoder.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: text } }] })}\n\n`));
-		},
-		pull(controller) {
-			controller.error(Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNRESET' } }));
-		}
+function droppingStreamResponse(text: string): AuraChatStream {
+	return streamOf(200, (emit, fail) => {
+		emit(encoder.encode(sseLine({ choices: [{ delta: { content: text } }] })));
+		fail(Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNRESET' } }));
 	});
-	return new Response(stream, { status: 200 });
+}
+
+/** Собрать AuraChatStream из сценария: так провайдер видит тот же контракт, что и в приложении. */
+function streamOf(status: number, produce: ChunkScenario): AuraChatStream {
+	const chunks: VSBuffer[] = [];
+	const source = chunkSource(produce);
+	const stream = new ReadableStream<Uint8Array>({
+		start: controller => {
+			let closed = false;
+			const close = (): void => { if (!closed) { closed = true; try { controller.close(); } catch { /* уже закрыт */ } } };
+			source.on('data', (chunk: VSBuffer) => {
+				if (closed) { return; }
+				chunks.push(chunk);
+				controller.enqueue(chunk.buffer.slice(0, chunk.byteLength));
+			});
+			source.on('error', error => { if (!closed) { closed = true; controller.error(error); } });
+			source.on('end', close);
+		},
+	});
+	return {
+		status,
+		ok: status >= 200 && status < 300,
+		body: stream,
+		text: async () => new TextDecoder().decode(VSBuffer.concat(chunks).buffer),
+		close: () => source.destroy(),
+	};
 }
 
 const USER_MESSAGE: IChatMessage = { role: 1, content: [{ type: 'text', value: 'hi' }] } as unknown as IChatMessage;
@@ -133,24 +207,24 @@ const OPTIONS = {} as ILanguageModelChatRequestOptions;
 suite('AuraApiChatProvider — smoke', () => {
 	ensureNoDisposablesAreLeakedInTestSuite();
 
-	let originalFetch: typeof globalThis.fetch;
 	let fetchCalls: string[];
 
 	setup(() => {
-		originalFetch = globalThis.fetch;
 		fetchCalls = [];
+		transport = async () => { throw new TypeError('fetch failed'); };
 	});
 
 	teardown(() => {
-		globalThis.fetch = originalFetch;
+		transport = async () => { throw new TypeError('fetch failed'); };
 	});
 
-	function stubFetch(handler: (url: string, callIndex: number) => Response): void {
-		globalThis.fetch = (async (input: unknown) => {
+	/** Подменить транспорт: провайдер ходит в сеть через службу запросов, а не fetch. */
+	function stubFetch(handler: (url: string, callIndex: number) => AuraChatStream): void {
+		transport = async (input: string) => {
 			const url = String(input);
 			fetchCalls.push(url);
 			return handler(url, fetchCalls.length - 1);
-		}) as typeof fetch;
+		};
 	}
 
 	async function collect(stream: AsyncIterable<{ type: string; value?: string }>): Promise<string> {
@@ -247,6 +321,21 @@ suite('AuraApiChatProvider — smoke', () => {
 		);
 		assert.strictEqual(fetchCalls.length, 1, '401 не должен ретраиться');
 		assert.deepStrictEqual(keysService.reports, [['dead', 401]]);
+	});
+
+	test('удалённый ключ: запрос уходит на живой, а не падает на unregistered-модели', async () => {
+		// Модель могла остаться в открытой сессии чата после удаления ключа:
+		// без фолбэка запрос падал с «provider … is not registered» до первого байта.
+		const keys = [makeKey('alive')];
+		const keysService = makeKeysService(keys, { alive: { ok: true } });
+		const provider = new AuraApiChatProvider(keysService, configStub, new NullLogService());
+
+		stubFetch(() => sseResponse('ответ живого ключа'));
+		const res = await provider.sendChatRequest('apiKeys/удалённый-ключ', [USER_MESSAGE], undefined, OPTIONS, CancellationToken.None);
+		const text = await collect(res.stream as AsyncIterable<{ type: string; value?: string }>);
+
+		assert.strictEqual(text, 'ответ живого ключа');
+		assert.ok(fetchCalls[0].startsWith('https://example.com/alive'), `уникальный ключ не выбран: ${fetchCalls[0]}`);
 	});
 
 	test('п.6: нет ключей — понятная ошибка с кнопкой «Добавить ключ», а не молчаливый падеж', async () => {

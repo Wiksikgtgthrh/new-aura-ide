@@ -36,8 +36,8 @@ import { ILanguageModelsService } from '../../chat/common/languageModels.js';
 import { IChatAgentService } from '../../chat/common/participants/chatAgents.js';
 import { ChatAgentLocation, ChatModeKind } from '../../chat/common/constants.js';
 import { ILanguageModelToolsService } from '../../chat/common/tools/languageModelToolsService.js';
-import { AuraListFilesTool, AuraOpenProjectTool, AuraReadFileTool, AuraWriteFileTool } from './auraApiTools.js';
-import { nullExtensionDescription } from '../../../services/extensions/common/extensions.js';
+import { AuraEditFileTool, AuraHarnessTool, AuraListFilesTool, AuraOpenProjectTool, AuraReadFileTool, AuraSearchTextTool, AuraWriteFileTool } from './auraApiTools.js';
+import { ExtensionIdentifier } from '../../../../platform/extensions/common/extensions.js';
 import { AuraApiEditorPane } from './auraApiEditorPane.js';
 import { AuraApiEditorInput, AuraApiEditorInputSerializer } from './auraApiEditorInput.js';
 import { AuraApiChatProvider, API_KEYS_VENDOR, API_KEYS_SYSTEM_PROMPT_SETTING } from './auraApiChatProvider.js';
@@ -58,6 +58,7 @@ import { ILogService } from '../../../../platform/log/common/log.js';
 import { IDialogService } from '../../../../platform/dialogs/common/dialogs.js';
 import { IFileService } from '../../../../platform/files/common/files.js';
 import { IWorkspaceContextService } from '../../../../platform/workspace/common/workspace.js';
+import { IEnvironmentService } from '../../../../platform/environment/common/environment.js';
 
 
 export const API_KEYS_OPEN_COMMAND_ID = 'apiKeys.openManager';
@@ -327,21 +328,29 @@ function registerAuraApiPlugin(instantiationService: IInstantiationService): voi
 		toolsService.registerTool(AuraReadFileTool.data, new AuraReadFileTool(accessor.get(IFileService), accessor.get(IWorkspaceContextService)));
 		toolsService.registerTool(AuraWriteFileTool.data, new AuraWriteFileTool(accessor.get(IFileService), accessor.get(IWorkspaceContextService)));
 		toolsService.registerTool(AuraListFilesTool.data, new AuraListFilesTool(accessor.get(IFileService), accessor.get(IWorkspaceContextService)));
+		// Поиск и точечная правка: без них модель или переписывает файл целиком по памяти,
+		// или ищет грипом из терминала — на большом проекте оба пути дороги и хрупки.
+		toolsService.registerTool(AuraSearchTextTool.data, new AuraSearchTextTool(accessor.get(IFileService), accessor.get(IWorkspaceContextService)));
+		toolsService.registerTool(AuraEditFileTool.data, new AuraEditFileTool(accessor.get(IFileService), accessor.get(IWorkspaceContextService)));
+		// Харнесс из маркета: модель запускает его инструменты сама, без просьб к пользователю.
+		toolsService.registerTool(AuraHarnessTool.data, new AuraHarnessTool(accessor.get(ICommandService), accessor.get(IWorkspaceContextService)));
 		// Открытие проекта: без него чат пишет файлы только в уже открытую папку,
 		// а на «сделай сайт» без папки создавал их мимо проводника.
 		toolsService.registerTool(AuraOpenProjectTool.data, new AuraOpenProjectTool(accessor.get(IFileService), accessor.get(IWorkspaceContextService), accessor.get(ICommandService)));
 
-		// Дефолтный чат-агент на BYOK-ключах. isCore:false — важно: именно такого агента
-		// ждёт SetupAgent (chatSetupProviders.whenAgentReady), иначе панель чата через
-		// 20 секунд показывает «Chat took too long to get ready… Copilot».
+		// Дефолтный чат-агент на BYOK-ключах. isCore: true — агент регистрируется ядром
+		// прямо в ChatAgentService, а не расширением. С isCore:false ChatService.activateDefaultAgent
+		// пытался «активировать расширение» с идентификатором nullExtensionDescription и падал
+		// с «Unknown extension nullExtensionDescription»: дефолтный агент так и не становился
+		// активным, и чат оставался без модели.
 		const chatAgentService = accessor.get(IChatAgentService);
 		chatAgentService.registerAgent(AURA_CHAT_AGENT_ID, {
 			id: AURA_CHAT_AGENT_ID,
 			name: 'aura',
-			fullName: localize('apiKeys.chatAgent.fullName', "Aura (ваши ключи)"),
+			fullName: localize('apiKeys.chatAgent.fullName', "API Keys (ваши ключи)"),
 			description: localize('apiKeys.chatAgent.description', "Отвечает через ваши API-ключи — без Copilot."),
 			isDefault: true,
-			isCore: false,
+			isCore: true,
 			modes: [ChatModeKind.Ask, ChatModeKind.Edit, ChatModeKind.Agent],
 			locations: [ChatAgentLocation.Chat],
 			slashCommands: [{
@@ -353,12 +362,23 @@ function registerAuraApiPlugin(instantiationService: IInstantiationService): voi
 			}],
 			disambiguation: [],
 			metadata: {},
-			extensionId: nullExtensionDescription.identifier,
+			// Кто регистрирует: ядро воркбенча. Пустой идентификатор расширения — честный,
+			// а не nullExtensionDescription, по которому ExtensionService падает.
+			extensionId: new ExtensionIdentifier('aura.aura-api'),
 			extensionVersion: undefined,
 			extensionDisplayName: 'API Keys',
 			extensionPublisherId: 'aura',
 		});
-		chatAgentService.registerAgentImplementation(AURA_CHAT_AGENT_ID, new AuraChatAgent(languageModels, toolsService));
+		// Правила из файлов (AGENTS.md проекта и дома, ядро харнесса) читаются на каждый
+		// запрос: пользователь может править их на ходу, перезапуск окна не нужен.
+		chatAgentService.registerAgentImplementation(AURA_CHAT_AGENT_ID, new AuraChatAgent(
+			languageModels,
+			toolsService,
+			accessor.get(IFileService),
+			accessor.get(IWorkspaceContextService),
+			accessor.get(IEnvironmentService),
+			accessor.get(ICommandService),
+		));
 		// Фоновая проверка ключей при старте окна: статусы живут в памяти, и без
 		// этой проверки провайдер чата после перезагрузки не видит ни одного
 		// «здорового» ключа — в кнопке Models пусто до ручной проверки в менеджере.
@@ -444,6 +464,19 @@ Registry.as<IConfigurationRegistry>(ConfigurationExtensions.Configuration).regis
 			type: 'string',
 			default: '',
 			markdownDescription: localize('apiKeys.chat.systemPrompt', "Системные правила для моделей API Keys: как модель должна себя вести в чате (стиль, ограничения, соглашения проекта). Добавляется первым системным сообщением к каждому запросу. Дополнительно работают штатные файлы правил: AGENTS.md и .github/copilot-instructions.md в корне проекта."),
+		},
+		// Активный эндпоинт: его пишет selectForChat при закреплении ключа. Без объявления
+		// в реестре настроек запись падала с «is not a registered configuration», и
+		// закреплённый ключ не переживал перезапуск окна.
+		'apiKeys.chat.baseUrl': {
+			type: 'string',
+			default: '',
+			markdownDescription: localize('apiKeys.chat.baseUrl', "Базовый URL ключа, закреплённого для чата. Заполняется командой «В чат» в менеджере ключей; вручную менять не нужно."),
+		},
+		'apiKeys.chat.model': {
+			type: 'string',
+			default: '',
+			markdownDescription: localize('apiKeys.chat.model', "Модель ключа, закреплённого для чата. Заполняется командой «В чат» в менеджере ключей; вручную менять не нужно."),
 		},
 		[API_KEYS_SLOW_FIRST_TOKEN_SETTING]: {
 			type: 'number',
